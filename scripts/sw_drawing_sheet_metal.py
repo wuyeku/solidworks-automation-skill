@@ -51,7 +51,7 @@ def _items(value) -> list[Any]:
 
 def _normalise_view_name(value: str) -> str:
     text = str(value or "").casefold()
-    if "前视" in text or "front" in text:
+    if "前视" in text or "正视" in text or "front" in text:
         return "front"
     if "上视" in text or "俯视" in text or "top" in text:
         return "top"
@@ -96,173 +96,136 @@ def _view_records(drawing) -> list[dict[str, Any]]:
     return records
 
 
-def _find_standard_view(drawing, orientation: str):
-    expected = orientation.casefold()
-    for record in _view_records(drawing):
-        if record["orientation"] == expected:
-            return record["view"]
-    raise RuntimeError(f"无法定位 {orientation} 标准视图")
+def _find_formed_front(drawing, records):
+    for record in records:
+        if record["orientation"] == "front" and not record["is_flat_pattern"]:
+            if not drawing.ActivateSheet(record["sheet"]):
+                raise RuntimeError(f"无法激活工程图页 {record['sheet']}")
+            return record
+    raise RuntimeError("无法定位成形工程图的前视图")
 
 
-def _visible_lines(view) -> list[dict[str, Any]]:
-    rows = []
-    for component in _items(_optional(view, "GetVisibleComponents", default=[])):
-        for edge in _items(_optional(view, "GetVisibleEntities2", component, 1, default=[])):
-            curve = _optional(edge, "GetCurve")
-            if curve is None or not bool(_optional(curve, "IsLine", default=False)):
-                continue
-            start = _optional(_optional(edge, "GetStartVertex"), "GetPoint")
-            end = _optional(_optional(edge, "GetEndVertex"), "GetPoint")
-            if start is None or end is None:
-                continue
-            start_mm = [float(value) * 1000.0 for value in start]
-            end_mm = [float(value) * 1000.0 for value in end]
-            rows.append(
-                {
-                    "edge": edge,
-                    "start": start_mm,
-                    "end": end_mm,
-                    "length": math.dist(start_mm, end_mm),
-                }
-            )
-    return rows
-
-
-def _select_edge_pair(view, first, second) -> None:
-    if not bool(_optional(view, "SelectEntity", first["edge"], False)):
-        raise RuntimeError("第一条尺寸边选择失败")
-    if not bool(_optional(view, "SelectEntity", second["edge"], True)):
-        raise RuntimeError("第二条尺寸边选择失败")
-
-
-def _create_pair_dimension(
-    drawing,
-    view,
-    first,
-    second,
-    *,
-    orientation: str,
-    position_mm: list[float],
-    expected_mm: float,
-    identifier: str,
+def add_associative_sheet_dimension(
+    drawing, view, entities, *, kind: str, position_mm, expected_mm: float,
+    identifier: str, prefix: str = "", suffix: str = "", arc_conditions=(),
 ):
-    drawing.ClearSelection2(True)
-    _select_edge_pair(view, first, second)
-    method = (
-        "AddHorizontalDimension2"
-        if orientation == "horizontal"
-        else "AddVerticalDimension2"
-    )
-    display = _optional(
-        drawing,
-        method,
-        float(position_mm[0]) / 1000.0,
-        float(position_mm[1]) / 1000.0,
-        0.0,
-    )
-    drawing.ClearSelection2(True)
-    if display is None:
-        raise RuntimeError(f"尺寸 {identifier} 创建失败")
-    dimension = get_com_member(display, "GetDimension2", 0)
-    actual_mm = float(get_com_member(dimension, "SystemValue")) * 1000.0
-    if abs(actual_mm - expected_mm) > 1e-5:
-        raise RuntimeError(
-            f"尺寸 {identifier} 数值 {actual_mm:.6f} 与要求 {expected_mm:.6f} 不一致"
-        )
-    annotation = get_com_member(display, "GetAnnotation")
-    persistent_name = "CAD_DIM__overall__" + identifier
-    if _optional(annotation, "SetName", persistent_name, default=False) is not True:
-        raise RuntimeError(f"尺寸 {identifier} 持久名称写入失败")
-    return {
-        "display": display,
-        "view": str(get_com_member(view, "Name")),
-        "orientation": orientation,
-        "value_mm": round(actual_mm, 6),
-        "persistent_name": persistent_name,
+    """Create and validate one dimension on explicit, view-specific model entities."""
+    methods = {
+        "horizontal": "AddHorizontalDimension2",
+        "vertical": "AddVerticalDimension2",
+        "diameter": "AddDiameterDimension2",
+        "radius": "AddRadialDimension2",
+        "angular": "AddDimension2",
     }
+    if kind not in methods or len(entities) not in (1, 2):
+        raise ValueError("Unsupported dimension kind or selection count")
+    if not get_com_member(drawing, "ActivateView", get_com_member(view, "Name")):
+        raise RuntimeError(f"{identifier}: cannot activate dimension view")
+    get_com_member(drawing, "ClearSelection2", True)
+    annotation = None
+    try:
+        manager = get_com_member(drawing, "SelectionManager")
+        data = get_com_member(manager, "CreateSelectData")
+        data.View = view
+        for index, entity in enumerate(entities):
+            if not (_optional(entity, "Select4", bool(index), data, default=False)
+                    or _optional(entity, "Select2", bool(index), 0, default=False)):
+                raise RuntimeError(f"{identifier}: model geometry selection failed")
+        if get_com_member(manager, "GetSelectedObjectCount2", -1) != len(entities):
+            raise RuntimeError(f"{identifier}: inconsistent selection count")
+        x, y = (float(value) / 1000 for value in position_mm)
+        display = get_com_member(drawing, methods[kind], x, y, 0.0)
+        if display is None:
+            raise RuntimeError(f"{identifier}: dimension creation failed")
+        annotation = get_com_member(display, "GetAnnotation")
+        dim = get_com_member(display, "GetDimension2", 0)
+        for index, condition in arc_conditions:
+            if get_com_member(dim, "SetArcEndCondition", index, condition) != 0:
+                raise RuntimeError(f"{identifier}: could not set arc attachment condition")
+        system_value = float(get_com_member(dim, "SystemValue"))
+        actual = math.degrees(system_value) if kind == "angular" else system_value * 1000
+        if (not math.isclose(actual, expected_mm, rel_tol=0, abs_tol=0.01)
+                or get_com_member(annotation, "IsDangling")
+                or get_com_member(annotation, "GetAttachedEntityCount3") != len(entities)):
+            raise RuntimeError(f"{identifier}: association or dimension value mismatch ({actual:g})")
+        if prefix:
+            native_prefix = get_com_member(display, "GetText", 1) or ""
+            get_com_member(display, "SetText", 1, prefix + native_prefix)
+        if suffix:
+            get_com_member(display, "SetText", 2, suffix)
+        if not get_com_member(annotation, "SetName", "CAD_SM_DIM_" + identifier):
+            raise RuntimeError(f"{identifier}: could not name dimension")
+        return display
+    except Exception:
+        if annotation is not None:
+            get_com_member(drawing, "ClearSelection2", True)
+            if _optional(annotation, "Select3", False, data, default=False):
+                _optional(get_com_member(drawing, "Extension"), "DeleteSelection2", 0)
+        raise
+    finally:
+        get_com_member(drawing, "ClearSelection2", True)
+
+
+def _formed_size_mm(view):
+    model = get_com_member(view, "ReferencedDocument")
+    box = get_com_member(model, "GetPartBox", True)
+    return tuple(round((box[i + 3] - box[i]) * 1000, 6) for i in range(3))
 
 
 def add_forming_dimensions(drawing) -> dict[str, Any]:
-    """Add the formed-state overall dimensions without importing all model dimensions."""
-    right = _find_standard_view(drawing, "right")
-    front = _find_standard_view(drawing, "front")
-    right_outline = [float(value) for value in get_com_member(right, "GetOutline")]
-    front_outline = [float(value) for value in get_com_member(front, "GetOutline")]
-    right_lines = _visible_lines(right)
-    front_lines = _visible_lines(front)
-
-    vertical_screen = [
-        row
-        for row in right_lines
-        if abs(row["start"][1] - row["end"][1]) < 0.05
-        and abs(row["start"][2] - row["end"][2]) > 20.0
+    """Measure formed envelope on actual projected model vertices."""
+    records = _view_records(drawing)
+    front = _find_formed_front(drawing, records)
+    expected = _formed_size_mm(front["view"])
+    views = [front["view"]] + [
+        record["view"] for record in records
+        if record is not front and record["sheet"] == front["sheet"]
+        and not record["is_flat_pattern"] and record["orientation"] != "isometric"
     ]
-    horizontal_screen = [
-        row
-        for row in right_lines
-        if abs(row["start"][2] - row["end"][2]) < 0.05
-        and abs(row["start"][1] - row["end"][1]) > 20.0
-    ]
-    front_vertical = [
-        row
-        for row in front_lines
-        if abs(row["start"][0] - row["end"][0]) < 0.05
-        and abs(row["start"][1] - row["end"][1]) > 20.0
-    ]
-    if not vertical_screen or not horizontal_screen or not front_vertical:
-        return {
-            "status": "review_required",
-            "error_code": "SHEET_METAL_FORMED_DIMENSION_EDGES_MISSING",
-            "dimensions": {},
-        }
-
     dimensions = {}
-    dimensions["FORMED_LENGTH_1650"] = _create_pair_dimension(
-        drawing,
-        right,
-        min(vertical_screen, key=lambda row: row["start"][1]),
-        max(vertical_screen, key=lambda row: row["start"][1]),
-        orientation="horizontal",
-        position_mm=[
-            (right_outline[0] + right_outline[2]) * 500.0,
-            (right_outline[1] - 0.012) * 1000.0,
-        ],
-        expected_mm=1650.0,
-        identifier="FORMED_LENGTH_1650",
-    )
-    dimensions["FORMED_WIDTH_1025"] = _create_pair_dimension(
-        drawing,
-        right,
-        min(horizontal_screen, key=lambda row: row["start"][2]),
-        max(horizontal_screen, key=lambda row: row["start"][2]),
-        orientation="vertical",
-        position_mm=[
-            (right_outline[2] + 0.012) * 1000.0,
-            (right_outline[1] + right_outline[3]) * 500.0,
-        ],
-        expected_mm=1025.0,
-        identifier="FORMED_WIDTH_1025",
-    )
-    dimensions["FORMED_DEPTH_105"] = _create_pair_dimension(
-        drawing,
-        front,
-        min(front_vertical, key=lambda row: row["start"][0]),
-        max(front_vertical, key=lambda row: row["start"][0]),
-        orientation="horizontal",
-        position_mm=[
-            (front_outline[0] + front_outline[2]) * 500.0,
-            (front_outline[3] + 0.012) * 1000.0,
-        ],
-        expected_mm=105.0,
-        identifier="FORMED_DEPTH_105",
-    )
+    for view in views:
+        if len(dimensions) == 3:
+            break
+        transform = get_com_member(get_com_member(view, "ModelToViewTransform"), "ArrayData")
+        outline = get_com_member(view, "GetOutline")
+        vertices = []
+        for component in _items(get_com_member(view, "GetVisibleComponents")):
+            for vertex in _items(get_com_member(view, "GetVisibleEntities2", component, 2)):
+                point = get_com_member(vertex, "GetPoint")
+                projected = [sum(point[k] * transform[k * 3 + i] for k in range(3)) for i in range(2)]
+                vertices.append((projected, vertex))
+        if not vertices:
+            continue
+        for axis, kind in enumerate(("horizontal", "vertical")):
+            world_axis = max(range(3), key=lambda k: abs(transform[3 * k + axis]))
+            token = "FORMED_" + "XYZ"[world_axis]
+            if token in dimensions or abs(transform[3 * world_axis + axis]) < 0.99999:
+                continue
+            low = min(vertices, key=lambda v: v[0][axis])[0][axis]
+            high = max(vertices, key=lambda v: v[0][axis])[0][axis]
+            if not math.isclose((high - low) * 1000, expected[world_axis], abs_tol=0.01):
+                continue
+            pair = []
+            for value in (low, high):
+                same_coordinate = [row for row in vertices if abs(row[0][axis] - value) < 1e-7]
+                pair.append(min(same_coordinate, key=lambda v: v[0][1 - axis])[1])
+            position = (
+                ((outline[0] + outline[2]) * 500, outline[1] * 1000 - 10)
+                if axis == 0 else (outline[0] * 1000 - 10, (outline[1] + outline[3]) * 500)
+            )
+            display = add_associative_sheet_dimension(
+                drawing, view, pair, kind=kind, position_mm=position,
+                expected_mm=expected[world_axis], identifier=token,
+            )
+            name = "CAD_DIM__overall__" + token
+            if not get_com_member(get_com_member(display, "GetAnnotation"), "SetName", name):
+                raise RuntimeError(f"{token}: could not bind dimension")
+            dimensions[token] = {"view": get_com_member(view, "Name"), "orientation": kind,
+                                 "value_mm": expected[world_axis], "persistent_name": name}
     return {
-        "status": "pass",
-        "dimension_count": len(dimensions),
-        "dimensions": {
-            key: {field: value for field, value in row.items() if field != "display"}
-            for key, row in dimensions.items()
-        },
+        "status": "pass" if len(dimensions) == 3 else "review_required",
+        "dimension_count": len(dimensions), "dimensions": dimensions,
+        "expected_model_xyz_mm": expected,
     }
 
 
@@ -272,31 +235,29 @@ def add_forming_information(
     *,
     position_mm: tuple[float, float] = (14.0, 305.0),
 ) -> dict[str, Any]:
-    """Add formed-state process information without inventing tolerances."""
-    bend_rows = analysis.get("bend_rows") or []
-    text = (
-        "FORMED STATE DATA\n"
-        "ENVELOPE  X105.000  Y1650.000  Z1025.000\n"
-        "SHEET THICKNESS  t=1.500\n"
-        "EDGE FLANGE  105.000\n"
-        f"BEND LINES  {len(bend_rows)}  ANGLE 90.000  R0.100  DIRECTION DOWN\n"
-        "CHAMFER 20.000 x 45.000 deg\n"
-        "DIMENSIONS ARE GEOMETRIC ONLY; TOLERANCES/DATUMS REQUIRE ENGINEER INPUT"
+    """Document only geometry backed by the part and its DXF."""
+    from scripts.sw_assembly import iter_feature_tree
+
+    front = _find_formed_front(drawing, _view_records(drawing))
+    model = get_com_member(front["view"], "ReferencedDocument")
+    thickness = next(
+        (
+            float(get_com_member(get_com_member(feature, "GetDefinition"), "Thickness")) * 1000
+            for feature, _ in iter_feature_tree(model)
+            if get_com_member(feature, "GetTypeName2") == "SheetMetal"
+        ), None,
     )
+    lines = [f"FLAT PATTERN BEND LINES  {analysis['bend_line_count']}"]
+    if thickness is not None:
+        lines.insert(0, f"SHEET THICKNESS  t={thickness:g}")
+    text = "\n".join(lines)
     note = _insert_note(
-        drawing,
-        text=text,
-        x_m=float(position_mm[0]) / 1000.0,
-        y_m=float(position_mm[1]) / 1000.0,
+        drawing, text=text, x_m=position_mm[0] / 1000, y_m=position_mm[1] / 1000,
         persistent_name="CAD_SM_FORMING_DATA",
     )
-    return {
-        "status": "pass",
-        "font_height_mm": note["char_height_mm"],
-        "position_mm": list(position_mm),
-        "text": text,
-        "persistent_name": note["persistent_name"],
-    }
+    return {"status": "pass", "font_height_mm": note["char_height_mm"],
+            "position_mm": list(position_mm), "text": text,
+            "persistent_name": note["persistent_name"]}
 
 
 def _insert_note(
@@ -482,7 +443,7 @@ def _center_mark_count(view) -> int:
     return count
 
 
-def add_flat_center_marks(view, *, expected_hole_count: int = 19) -> dict[str, Any]:
+def add_flat_center_marks(view, *, expected_hole_count: int) -> dict[str, Any]:
     """Insert circular-hole centre marks and verify the native mark count."""
     before = _center_mark_count(view)
     api_returned = None
@@ -514,7 +475,7 @@ def add_flat_center_marks(view, *, expected_hole_count: int = 19) -> dict[str, A
     return {
         "status": (
             "pass"
-            if after > 0 or api_returned is True
+            if after >= expected_hole_count
             else "review_required"
         ),
         "insert_type": "holes",
@@ -564,12 +525,13 @@ def add_coordinate_table(
         max_rows=rows_per_block,
     )
     block_width = max(120.0, min(block_width_mm, 140.0))
+    coordinates = analysis["coordinate_system"]
+    width, height = coordinates["extents_mm"]
     title_note = _insert_note(
         drawing,
         text=(
-            "FLAT DATUM O=(512.500,-862.250); "
-            "X=Y_dxf+862.250; Y=512.500-X_dxf; "
-            "ENVELOPE 1789.500 x 1127.250"
+            f"FLAT DATUM  {coordinates['x_formula']}; {coordinates['y_formula']}; "
+            f"ENVELOPE {width:g} x {height:g}"
         ),
         x_m=origin_mm[0] / 1000.0,
         y_m=(origin_mm[1] + 7.0) / 1000.0,
@@ -744,21 +706,24 @@ def add_flat_pattern_sheet(
             "status": "failed",
             "error_code": "DRAWING_FLAT_PATTERN_VIEW_CREATE_FAILED",
         }
-    view.ScaleDecimal = 0.2
+    view.UseSheetScale = 0
+    flat_scale = float(coordinate_table_layout["flat_scale"])
+    view.ScaleDecimal = flat_scale
+    sheet_result["scale"] = _set_scale(sheet_result["sheet"], 1.0, 1.0 / flat_scale)
     view.Angle = 0.0
     _optional(view, "ShowSheetMetalBendNotes", True)
     get_com_member(drawing, "EditRebuild3")
     placement = _place_view(view, (0.205, 0.150))
     bend_line_count = int(_optional(view, "GetBendLineCount", default=0) or 0)
     flat_flags = bool(_optional(view, "IsFlatPatternView", default=False))
-    if not flat_flags or bend_line_count != 3:
+    if not flat_flags or bend_line_count != analysis["bend_line_count"]:
         return {
             "status": "failed",
             "error_code": "DRAWING_FLAT_PATTERN_VIEW_VERIFY_FAILED",
             "is_flat_pattern_view": flat_flags,
             "bend_line_count": bend_line_count,
         }
-    center_marks = add_flat_center_marks(view)
+    center_marks = add_flat_center_marks(view, expected_hole_count=analysis["round_hole_count"])
     try:
         details = _create_flat_detail_views(
             drawing,
@@ -811,14 +776,12 @@ def add_flat_pattern_sheet(
         "datum_note": table["datum_note"],
         "dimension_ownership": {
             "formed_sheet": [
-                "overall length 1650 mm",
-                "overall width 1025 mm",
-                "overall depth 105 mm",
+                "formed envelope length, width and depth",
                 "thickness, bend and flange process note",
             ],
             "flat_sheet": [
-                "71 internal cutout specifications and datum coordinates",
-                "3 bend-line coordinates and directions",
+                "internal cutout specifications and datum coordinates",
+                "bend-line locations and orientations",
                 "flat datum, coordinate formulas and envelope",
             ],
             "model_dimension_import": False,
@@ -836,14 +799,9 @@ def sheet_metal_layout_decision(
     formed_scale = float(options.get("formedScale", 0.1) or 0.1)
     flat_scale = float(options.get("flatScale", 0.2) or 0.2)
     if analysis is None:
-        extent_x, extent_y = 1789.5, 1127.25
-        row_count = 74
-    else:
-        extent_x, extent_y = (
-            float(value)
-            for value in analysis["coordinate_system"]["extents_mm"]
-        )
-        row_count = len(analysis["table_rows"]) + len(analysis["bend_rows"])
+        return {"status": "blocked", "error_code": "DRAWING_SHEET_METAL_FLAT_PATTERN_EVIDENCE_MISSING"}
+    extent_x, extent_y = (float(value) for value in analysis["coordinate_system"]["extents_mm"])
+    row_count = len(analysis["table_rows"]) + len(analysis["bend_rows"])
     draw_w = extent_x * flat_scale
     draw_h = extent_y * flat_scale
     table_rows_per_block = int(
@@ -996,6 +954,7 @@ def verify_sheet_metal_drawing(
     flat_paper_size: str,
     formed_scale: float,
     flat_scale: float,
+    formed_model_xyz_mm: tuple[float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Verify native view identity, scale, table coverage and page bounds."""
     issues: list[dict[str, Any]] = []
@@ -1091,19 +1050,19 @@ def verify_sheet_metal_drawing(
                     "message": "view is not identified as flat pattern",
                 }
             )
-        if bend_line_count != 3:
+        if bend_line_count != analysis["bend_line_count"]:
             issues.append(
                 {
                     "code": "SHEET_METAL_BEND_LINE_COUNT",
-                    "message": f"expected 3 bend lines, found {bend_line_count}",
+                    "message": f"expected {analysis['bend_line_count']} bend lines, found {bend_line_count}",
                 }
             )
-        if center_mark_count < 1:
+        if center_mark_count < analysis["round_hole_count"]:
             issues.append(
                 {
                     "code": "SHEET_METAL_CENTER_MARKS",
                     "message": (
-                        "no circular-hole centre marks could be read back"
+                        "native hole centre mark coverage is below the model count"
                     ),
                 }
             )
@@ -1153,22 +1112,22 @@ def verify_sheet_metal_drawing(
                 "unknown": unknown_ids,
             }
         )
-    if analysis.get("internal_cutout_count") != 71:
+    if analysis.get("internal_cutout_count") != len(analysis["table_rows"]):
         issues.append(
             {
                 "code": "SHEET_METAL_INTERNAL_CUTOUT_COUNT",
                 "message": (
-                    "expected 71 internal cutouts, found "
+                    "flat geometry and coordinate table counts differ, geometry has "
                     f"{analysis.get('internal_cutout_count')}"
                 ),
             }
         )
-    if analysis.get("bend_line_count") != 3:
+    if analysis.get("bend_line_count") != len(analysis["bend_rows"]):
         issues.append(
             {
                 "code": "SHEET_METAL_DXF_BEND_LINE_COUNT",
                 "message": (
-                    "expected 3 DXF bend lines, found "
+                    "DXF bend geometry and table counts differ, geometry has "
                     f"{analysis.get('bend_line_count')}"
                 ),
             }
@@ -1189,10 +1148,10 @@ def verify_sheet_metal_drawing(
             }
         )
 
-    flat_scale_text = _title_scale_evidence(flat_notes, "1:5")
+    flat_scale_text = _title_scale_evidence(flat_notes, f"1:{1.0 / flat_scale:g}")
     formed_scale_text = _title_scale_evidence(
         _all_notes_for_sheet(drawing, formed_sheet_name),
-        f"1:{round(1.0 / formed_scale)}",
+        f"1:{1.0 / formed_scale:g}",
     )
     for sheet_name, evidence in (
         (flat_sheet_name, flat_scale_text),
@@ -1303,10 +1262,12 @@ def verify_sheet_metal_drawing(
                         ),
                     }
                 )
+    if formed_model_xyz_mm is None:
+        front = _find_formed_front(drawing, _view_records(drawing))
+        formed_model_xyz_mm = _formed_size_mm(front["view"])
     expected_dimensions = {
-        "CAD_DIM__overall__FORMED_LENGTH_1650": 1650.0,
-        "CAD_DIM__overall__FORMED_WIDTH_1025": 1025.0,
-        "CAD_DIM__overall__FORMED_DEPTH_105": 105.0,
+        "CAD_DIM__overall__FORMED_" + axis: value
+        for axis, value in zip("XYZ", formed_model_xyz_mm)
     }
     actual_dimensions = {row["name"]: row for row in dimensions}
     missing_dimensions = sorted(set(expected_dimensions) - set(actual_dimensions))

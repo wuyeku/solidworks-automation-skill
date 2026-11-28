@@ -18,6 +18,20 @@
     },
     "modelSizeMm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number", "exclusiveMinimum": 0 } },
     "insertModelDimensions": { "type": "boolean" },
+    "slotCenterDimensions": { "type": "boolean" },
+    "dimensionPrecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "linear": { "enum": [2, 3] },
+        "trailingZeros": { "enum": ["show", "hide"] },
+        "overrides": {
+          "type": "object",
+          "propertyNames": { "minLength": 1 },
+          "additionalProperties": { "enum": [2, 3] }
+        }
+      }
+    },
     "drawingTemplatePath": { "type": "string", "minLength": 1 },
     "drawingTemplateCandidates": {
       "type": "array",
@@ -51,7 +65,13 @@
     "titleBlock": { "type": "object" },
     "notes": { "type": "array", "items": { "type": "string" } },
     "bom": { "type": "object" },
-    "sheetMetal": { "type": "object" },
+    "sheetMetal": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["formed_and_flat", "existing_flat"] },
+        "rotationDegrees": { "enum": [0, 180] }
+      }
+    },
     "modelEvidence": { "type": "string" },
     "outputs": {
       "type": "object",

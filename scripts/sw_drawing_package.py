@@ -144,9 +144,11 @@ def generate_package(
         else None
     )
     sheet_metal_enabled = bool(sheet_metal and sheet_metal.get("enabled", True))
+    existing_flat = sheet_metal_enabled and sheet_metal.get("mode") == "existing_flat"
+    planar_slot_drawing = spec.get("documentType") == "part" and spec.get("slotCenterDimensions") is True
     sheet_metal_layout = None
     flat_analysis = None
-    if sheet_metal_enabled:
+    if sheet_metal_enabled and not existing_flat:
         flat_evidence = Path(
             str(sheet_metal.get("flatPatternEvidencePath") or "")
         ).expanduser()
@@ -163,9 +165,10 @@ def generate_package(
         spec["paperSize"] = sheet_metal_layout["paper_size"]
         spec["scale"] = sheet_metal_layout["formed_scale"]
         spec["insertModelDimensions"] = False
-    capability = validate_generic_drawing_generation(spec)
-    if capability["status"] != "pass":
-        return capability
+    if not (existing_flat or planar_slot_drawing):
+        capability = validate_generic_drawing_generation(spec)
+        if capability["status"] != "pass":
+            return capability
     source = Path(spec["sourceModel"]).expanduser().resolve(strict=True)
     if source.suffix.casefold() != (".sldasm" if spec["documentType"] == "assembly" else ".sldprt"):
         raise ValueError("源文件类型与 DrawingSpec.documentType 不一致")
@@ -178,6 +181,12 @@ def generate_package(
     for path in (drawing_path, pdf_path, report_path):
         if path.is_symlink() or (path.exists() and not overwrite):
             raise ValueError("输出已存在或为符号链接，拒绝覆盖")
+    if existing_flat or planar_slot_drawing:
+        if drawing_template_path:
+            return {"status": "blocked", "error_code": "DRAWING_EXISTING_FLAT_REQUIRES_DEFAULT_GB"}
+        from scripts.sw_drawing_flat_existing import generate_existing_flat_package
+
+        return generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_path)
     advanced_native = any(
         (spec.get("professionalAnnotations") or {}).get(key)
         for key in ("datums", "geometricTolerances")
@@ -420,6 +429,7 @@ def generate_package(
                         flat_paper_size=sheet_metal_layout["paper_size"],
                         formed_scale=float(sheet_metal_layout["formed_scale"]),
                         flat_scale=float(sheet_metal_layout["flat_scale"]),
+                        formed_model_xyz_mm=forming_dimensions["expected_model_xyz_mm"],
                     )
                 structure = inspect_drawing_structure(drawing, paper_size_hint=spec["paperSize"], title_block_box=generation["layout"].get("title_block_box"))
                 sheet_setup = generation.get("sheetSetup") or {}

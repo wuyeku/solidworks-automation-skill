@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.sheet_metal_geometry import split_table_columns
+from scripts.sheet_metal_geometry import analyze_flat_pattern_dxf, group_feature_patterns, split_table_columns
 from scripts.sw_drawing_sheet_metal import (
     _title_scale_evidence,
     sheet_metal_layout_decision,
@@ -60,6 +60,49 @@ def test_sheet_metal_table_split_rejects_insufficient_capacity():
 
     with pytest.raises(ValueError, match="exceed table capacity"):
         split_table_columns(rows, max_columns=4, max_rows=18)
+
+
+def test_flat_analysis_uses_actual_blank_and_bend_counts(tmp_path):
+    import ezdxf
+
+    drawing = ezdxf.new(units=4)
+    modelspace = drawing.modelspace()
+    corners = ((0, 0), (150, 0), (150, 80), (0, 80))
+    for start, end in zip(corners, (*corners[1:], corners[0])):
+        modelspace.add_line(start, end)
+    for x in (24, 44, 64):
+        modelspace.add_circle((x, 25), 3)
+    modelspace.add_line((10, 55), (90, 55))
+    modelspace.add_line((102, 60), (128, 75))
+    path = tmp_path / "blank.dxf"
+    drawing.saveas(path)
+
+    result = analyze_flat_pattern_dxf(path)
+
+    assert result["coordinate_system"]["extents_mm"] == [150, 80]
+    assert result["round_hole_count"] == 3
+    assert result["non_round_cutout_count"] == 0
+    assert result["bend_line_count"] == 2
+    assert result["feature_patterns"][0]["pitch_mm"] == [20, 0]
+    assert result["feature_patterns"][0]["counts"] == [3, 1]
+
+
+def test_regular_hole_grid_preserves_ids_and_missing_cells_are_not_implied():
+    points = [(x, y + (0.001 if x == 20 else 0)) for x in (10, 20, 30) for y in (5, 15)]
+    rows = [
+        {
+            "id": f"H{index}", "family": "hole", "direction": "",
+            "specification": "Ø6", "x_mm": x, "y_mm": y,
+            "geometry": {"width_mm": 6, "height_mm": 6, "radii_mm": [3]},
+        }
+        for index, (x, y) in enumerate(points)
+    ]
+    complete = group_feature_patterns(rows)
+    assert len(complete) == 1
+    assert complete[0]["counts"] == [3, 2]
+    with_gap = group_feature_patterns(rows[:-1])
+    assert max(len(pattern["ids"]) for pattern in with_gap) == 3
+    assert {item for pattern in with_gap for item in pattern["ids"]} == {row["id"] for row in rows[:-1]}
 
 
 def test_sheet_metal_title_scale_evidence_matches_each_field():

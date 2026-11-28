@@ -9,6 +9,10 @@ description: 规划和验收 SolidWorks 工程图、模板、标题栏、BOM、�
 
 工程图执行细节以现有 `subskills/solidworks-engineering-drawing/SKILL.md` 为准。本 Skill 负责项目级路由和验收，不复制底层实现。
 
+同时提供三维零件、参考图和出库图时，按[复杂钣金对照流程](../../../subskills/solidworks-engineering-drawing/SKILL.md#复杂钣金图的对照与尺寸分配)分配成形、展开和局部尺寸，并保留模型差异与定位证据。
+
+已保存为展开状态且要求单页加工图时，选择 `sheetMetal.mode=existing_flat`，按[单页展开加工图流程](../../../subskills/solidworks-engineering-drawing/SKILL.md#已展开零件的单页加工图)核对原生孔距、边距和尺寸链。
+
 ## 工作流
 
 1. 确认源零件或装配体只读。
@@ -31,8 +35,8 @@ description: 规划和验收 SolidWorks 工程图、模板、标题栏、BOM、�
 
 ## 模板选择
 
-- 未指定图幅时使用 SolidWorks 当前默认 `.drwdot`。
-- 指定图幅时选择实际尺寸匹配的标准 `.drwdot`，显式模板优先。
+- GB 工程图优先使用 SolidWorks 当前配置的默认 GB `.drwdot` 和原生标题栏。默认图幅容纳不足时，使用匹配的标准 GB 图幅与原生图纸格式。
+- 保留原生标题栏的线框、字段与属性链接。按实际模板字段填写已确认的值，禁止简化或重绘标题栏。
 - 通过真实模板尺寸、方向和投影验证选择结果，不能只根据文件名判断。
 - 请求图幅与模板不一致时在创建文档前阻断，不静默切换到其他模板。
 

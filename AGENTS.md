@@ -10,6 +10,8 @@
 
 正式阶段进度以 `PROJECT_STATUS.md` 为准，变更历史以 `CHANGELOG.md` 为准，能力等级和限制以 `docs/CAPABILITY_MATRIX.md` 与 `capabilities.yaml` 为准。
 
+工程图各能力的验证范围见[工程图能力与验证边界](docs/CAPABILITY_MATRIX.md#工程图能力与验证边界)。记录定向样件验证时应注明样件、SolidWorks 版本、执行入口和证据路径。自动检查、人工图面反馈及正式审图分别记录。
+
 ## 项目定位
 
 本项目是基于作者的 `solidworks-automation-skill` 建立的个人长期维护分支，目标是把 SolidWorks 零件、装配、工程图、BOM、检查、钣金、焊件和文件交付能力稳定接入 MCP。

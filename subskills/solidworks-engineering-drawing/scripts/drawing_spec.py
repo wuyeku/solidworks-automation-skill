@@ -131,10 +131,30 @@ def validate_drawing_spec(source: str | Path | Mapping[str, Any]) -> dict[str, A
         else:
             center_mark_views[semantic_view] = index
 
-    if spec.get("documentType") == "sheet_metal":
+    if "dimensionPrecision" in spec and not (spec.get("slotCenterDimensions") is True or (
+        spec.get("documentType") == "sheet_metal" and (spec.get("sheetMetal") or {}).get("mode") == "existing_flat"
+    )):
+        issues.append(_issue("DRAWING_DIMENSION_PRECISION_MODE_UNSUPPORTED", "线性精度支持单页平板整体槽中心及已展开钣金模式", path="dimensionPrecision"))
+    if spec.get("slotCenterDimensions") is True and (
+        spec.get("documentType") not in ("part", "sheet_metal") or
+        (spec.get("documentType") == "sheet_metal" and (spec.get("sheetMetal") or {}).get("mode") != "existing_flat")
+    ):
+        issues.append(_issue("DRAWING_SLOT_CENTER_VIEW_UNSUPPORTED", "腰形孔整体中心模式需要平板零件或已展开零件", path="slotCenterDimensions"))
+    if spec.get("documentType") == "sheet_metal" or spec.get("slotCenterDimensions") is True:
         sheet_metal = spec.get("sheetMetal") or {}
         evidence = sheet_metal.get("flatPatternEvidencePath")
-        if not evidence or not Path(str(evidence)).expanduser().is_file():
+        if sheet_metal.get("mode") == "existing_flat" or spec.get("slotCenterDimensions") is True:
+            if standard != "GB_T" or projection != "first_angle":
+                issues.append(_issue("DRAWING_EXISTING_FLAT_STANDARD", "已展开单视图模式使用 GB 第一角图纸", path="standard"))
+            extra_views = isinstance(views, dict) and any(
+                name != "front" and (view.get("required", True) if isinstance(view, dict) else bool(view))
+                for name, view in views.items()
+            )
+            ignored_options = ("requiredDimensions", "holeRequirements", "professionalAnnotations", "drawingTemplatePath",
+                               "templateCandidates", "drawingTemplateCandidates", "bom", "notes", "insertModelDimensions")
+            if (sheet_metal.get("enabled") is False or extra_views or any(spec.get(k) for k in ignored_options)):
+                issues.append(_issue("DRAWING_EXISTING_FLAT_OPTIONS_CONFLICT", "已展开模式自动创建一张 GB 图、一个视图及几何驱动尺寸", path="sheetMetal"))
+        elif not evidence or not Path(str(evidence)).expanduser().is_file():
             issues.append(_issue("DRAWING_SHEET_METAL_FLAT_PATTERN_EVIDENCE_MISSING", "钣金工程图缺少可靠展开图证据，当前只能阻断或进入 pilot", "warning", "sheetMetal.flatPatternEvidencePath"))
 
     drawing_template = spec.get("drawingTemplatePath")
