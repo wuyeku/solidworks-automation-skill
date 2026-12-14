@@ -12,6 +12,8 @@
 
 工程图各能力的验证范围见[工程图能力与验证边界](docs/CAPABILITY_MATRIX.md#工程图能力与验证边界)。记录定向样件验证时应注明样件、SolidWorks 版本、执行入口和证据路径。自动检查、人工图面反馈及正式审图分别记录。
 
+工程图阶段提交须分别记录正式 MCP、独立 MCP、内部执行核心和本机专项脚本的证据范围。客户图号、参考图、模型、实际参数和原始证据留存本机。专项复现资料先在本机归档并核验，仓库只保存脱敏流程和接入状态。参考图驱动、视图辅助基准及参数分段遵循现有工程图子 Skill。
+
 ## 项目定位
 
 本项目是基于作者的 `solidworks-automation-skill` 建立的个人长期维护分支，目标是把 SolidWorks 零件、装配、工程图、BOM、检查、钣金、焊件和文件交付能力稳定接入 MCP。
@@ -34,6 +36,7 @@
 - 当前正式 MCP 配置指向 `D:\Projects\SolidWorks-MCP\.venv\Scripts\python.exe` 和 `D:\Projects\SolidWorks-MCP\mcp-server\server.py`。
 - 当前开发源码位于 `D:\Projects\SolidWorks-MCP`。
 - 不得在无明确授权时修改 MCP 客户端配置，不得重启或终止当前正式 MCP。
+- 正式部署验收应记录同一 MCP 调用返回的执行模块路径和驻留代码指纹，并与 D 盘源码核对。连接级重载授权仅覆盖本项目连接，Router、全局配置和其他服务另行授权。
 - D 盘仓库当前分支为 `feature/stage5-93-tools`。
 
 ## 工具与能力口径

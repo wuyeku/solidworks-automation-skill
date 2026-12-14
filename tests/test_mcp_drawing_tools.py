@@ -114,3 +114,37 @@ def test_compat_package_entry_forwards_explicit_drawing_template(tmp_path, monke
         "overwrite": False,
         "drawing_template_path": r"C:\templates\gb_a3.drwdot",
     }]
+
+
+@pytest.mark.parametrize("detail_level", ["summary", "full"])
+def test_flat_drawing_response_preserves_saved_report_without_inline_geometry(tmp_path, monkeypatch, detail_level):
+    from scripts import sw_drawing_flat_existing
+
+    spec = tmp_path / "drawing.json"
+    spec.write_text("{}", encoding="utf-8")
+    report = tmp_path / "review_report.json"
+    report.write_text('{"outline": [[1, 2]]}', encoding="utf-8")
+    payload = {
+        "mode": "planar_part", "status": "review_required", "manual_review_required": True,
+        "outputs": {"report": str(report)}, "paper": "A3", "scale": 2,
+        "native_audit": {"native_dimensions": {"A": {"precision": 3}}, "issues": []},
+        "slot_center_marks": {"S": {}}, "feature_annotation_groups": {"S": {}},
+        "created": [{"category": "center-chain"}], "failed": [],
+        "pdf_rendering": {"collisions": []}, "slot_layout_audit": {"findings": []},
+        "reopened_slot_refinement": {"before": 2, "after": 0, "accepted": True},
+        "outline": [[1, 2]],
+    }
+    monkeypatch.setattr(server, "_run_locked", lambda operation, response_format: operation())
+    monkeypatch.setattr(server, "drawing_generate_package", lambda *args, **kwargs: payload, raising=False)
+
+    result = server.solidworks_generate_drawing(server.SolidWorksGenerateDrawingInput(
+        spec_path=str(spec), output_dir=str(tmp_path), detail_level=detail_level))
+
+    assert result["outputs"]["report"] == str(report)
+    assert result["execution"]["module"] == sw_drawing_flat_existing.__name__
+    assert ("outline" in result) == (detail_level == "full")
+    if detail_level == "summary":
+        assert result["verification"]["dimension_precision"] == [3]
+        assert result["verification"]["center_chain_dimensions"] == 1
+        assert result["verification"]["reopened_slot_refinement"]["accepted"]
+    assert json.loads(report.read_text(encoding="utf-8")) == {"outline": [[1, 2]]}

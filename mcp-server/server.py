@@ -1108,6 +1108,8 @@ class SolidWorksGenerateDrawingInput(BaseInput):
     overwrite: bool = Field(default=False, description="Allow replacing this run's requested drawing output.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
+    detail_level: Literal["summary", "full"] = "summary"
+
     @field_validator("spec_path")
     @classmethod
     def drawing_spec_must_exist(cls, value: str) -> str:
@@ -4125,13 +4127,52 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
     """按 DrawingSpec 自动创建工程图、原生尺寸/基本尺寸、基准及单框/复合 GD&T（公共基准、投影公差带、轮廓偏置、CZ/SZ），保存重开核验并导出 PDF、预览和审视报告（原生标注限 SW2026，设计公差须明确）。"""
 
     def op():
-        return drawing_generate_package(
+        result = drawing_generate_package(
             params.spec_path,
             params.output_dir,
             params.drawing_filename,
             overwrite=params.overwrite,
             drawing_template_path=params.drawing_template_path,
         )
+        if result.get("mode") not in {"existing_flat", "planar_part"} or not result.get("outputs", {}).get("report"):
+            return result
+        import hashlib
+        import marshal
+
+        executor = sys.modules["scripts.sw_drawing_flat_existing"].generate_existing_flat_package
+        execution = {
+            "pid": os.getpid(),
+            "module": executor.__module__,
+            "loaded_code_path": executor.__code__.co_filename,
+            "loaded_code_sha256": hashlib.sha256(marshal.dumps(executor.__code__)).hexdigest(),
+        }
+        if params.detail_level == "full":
+            return {**result, "execution": execution}
+        native = result["native_audit"]
+        rendering = result["pdf_rendering"]
+        layout = result.get("slot_layout_audit") or {}
+        return {
+            "status": result["status"],
+            "mode": result["mode"],
+            "manual_review_required": result["manual_review_required"],
+            "outputs": result["outputs"],
+            "execution": execution,
+            "verification": {
+                "paper": result["paper"],
+                "scale": result["scale"],
+                "dimensions": len(native["native_dimensions"]),
+                "native_issue_count": len(native["issues"]),
+                "slot_center_marks": len(result["slot_center_marks"]),
+                "feature_groups": len(result["feature_annotation_groups"]),
+                "center_chain_dimensions": sum(row["category"] == "center-chain" for row in result["created"]),
+                "dimension_precision": sorted({row["precision"] for row in native["native_dimensions"].values()
+                                               if row.get("precision") is not None}),
+                "layout_finding_count": len(layout.get("findings", [])) if layout else None,
+                "pdf_collisions": len(rendering["collisions"]),
+                "failed_dimensions": len(result["failed"]),
+                "reopened_slot_refinement": result["reopened_slot_refinement"],
+            },
+        }
 
     return _run_locked(op, params.response_format)
 

@@ -9,9 +9,13 @@ import shutil
 
 from scripts.sheet_metal_geometry import _classify, _component_rows
 from scripts.sw_connect import activate_document, create_empty_dispatch_variant, find_template, get_com_member as r, save_document
-from scripts.sw_drawing_flat_layout import Anchor, Edge, Opening, arrange_dimensions, select_dimensions
+from scripts.sw_drawing_flat_layout import Anchor, Edge, Opening, arrange_dimensions, review_dimension_plan, select_dimensions
 from scripts.sw_drawing_sheet_metal import PAPER_CODES, PAPER_MM, _items, _optional, _place_view, add_associative_sheet_dimension, add_flat_center_marks
-from scripts.sw_drawing_slot_layout import audit_slot_layout, optimize_slot_layout
+from scripts.sw_drawing_slot_layout import (
+    apply_joint_layout, audit_slot_layout, layout_improves, layout_quality,
+    new_pdf_text_contacts, optimize_slot_layout, reapply_joint_moves,
+    refine_slot_pairs, unaffected_joint_moves,
+)
 
 
 # SolidWorks 2025 swconst.tlb: drawing drafting preference and option IDs.
@@ -19,6 +23,8 @@ _LINEAR_PRECISION = 24
 _LINEAR_OPTIONS = (200, 204, 206, 208)  # dimensions, diameter, linear, radius
 _TRAILING_ZEROES = 15
 _DOCUMENT_PRECISION = -2
+_SLOT_CENTER_TOLERANCE_M = 1e-5
+_SKETCH_POINT_ATTACHMENT = 25
 
 
 def _set_dimension_defaults(drawing, settings):
@@ -49,6 +55,26 @@ def _attachments_match(ext, expected, actual):
         else:
             return False
     return not remaining
+
+
+def _bend_point_identity(point):
+    return tuple(r(point, "GetID")), tuple(r(point, axis) for axis in "XYZ")
+
+
+def _bend_attachments_match(ext, row, current, entities, types, bends):
+    """Compare the native bend endpoint in the reopened view, where its ID is scoped."""
+    if len(current) != 2 or len(entities) != 2 or len(types) != 2:
+        return False
+    endpoints = {_bend_point_identity(p.ref) for bend in bends for p in (bend.start, bend.end)
+                 if math.dist(p.xy, row["anchor_mm"][1]) < .0001}
+    if len(endpoints) != 1:
+        return False
+    for index, (entity, kind) in enumerate(zip(entities, types)):
+        if (entity is not None and kind == _SKETCH_POINT_ATTACHMENT
+                and _bend_point_identity(entity) in endpoints
+                and _attachments_match(ext, row["native_refs"][:1], [current[1 - index]])):
+            return True
+    return False
 
 
 def _saved_geometry(model, *, require_sheet_metal=True):
@@ -177,6 +203,10 @@ def read_existing_flat_view(view):
         else:
             kind = "cutout"
         openings.append(Opening(f"P{i:03}", center, size, kind, edges))
+    return outline, openings, _read_bend_lines(view, project), bounds, unsupported
+
+
+def _read_bend_lines(view, project):
     bends = []
     for segment in _items(r(view, "GetBendLines")):
         if not r(segment, "IsBendLine"):
@@ -191,55 +221,74 @@ def read_existing_flat_view(view):
                            for i in range(3)]
             points.append(Anchor(project(model_point), point))
         bends.append(Edge(*points, segment))
-    return outline, openings, bends, bounds, unsupported
+    return bends
 
 
-def _choose_paper(bounds, dimensions, openings, requested_paper=None, requested_scale=None):
+_LANDSCAPE_GB = ("A4", "A3", "A2", "A1", "A0")
+_FLAT_SCALES = (5., 2., 1., .5, .4, .25, .2, .125, .1, .05, .02)
+
+
+def _choose_paper(bounds, dimensions, openings, requested_paper=None, requested_scale=None, *,
+                  outline=(), available_formats):
     width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
-    candidates = (requested_paper,) if requested_paper else ("A4", "A3", "A2", "A1", "A0")
-    best = None
+    available = ", ".join(available_formats) or "none"
+    if requested_paper and requested_paper not in available_formats:
+        raise ValueError(f"Native GB sheet format not found for {requested_paper}. Available: {available}")
+    candidates = (requested_paper,) if requested_paper else tuple(p for p in _LANDSCAPE_GB if p in available_formats)
+    if not candidates:
+        raise ValueError("No native GB landscape sheet formats are available")
+    if width <= 0 or height <= 0:
+        raise ValueError("Existing-flat view has an invalid projected envelope")
     if isinstance(requested_scale, str):
         numerator, denominator = map(float, requested_scale.split(":"))
         if min(numerator, denominator) <= 0:
             raise ValueError("Drawing scale must be positive")
         requested_scale = numerator / denominator
-    # Prefer a tightly filled landscape format while retaining room for dimension lanes.
+    opening_span = min((min(f.size) for f in openings if min(f.size) > 0), default=math.inf)
+    # Keep the narrowest opening at least 0.5 mm wide on paper. For automatic scale,
+    # also avoid reductions below half the best envelope fit on an installed format.
+    fits = {paper: min((PAPER_MM[paper][0] - 74) / width, (PAPER_MM[paper][1] - 94) / height)
+            for paper in candidates}
+    minimum_scale = max(.5 / opening_span, min(1., max(fits.values()) / 2) if requested_scale is None else 0.)
+    scales = (float(requested_scale),) if requested_scale is not None else _FLAT_SCALES
+    if not all(math.isfinite(value) and value > 0 for value in scales):
+        raise ValueError("Drawing scale must be positive")
+    best_blocked = None
     for paper in candidates:
-        w, h = PAPER_MM[paper]
-        scales = (float(requested_scale),) if requested_scale else (5., 2., 1., .5, .4, .25, .2, .125, .1, .05, .02)
         for scale in scales:
-            if width * scale > w - 74 or height * scale > h - 94:
+            if scale > fits[paper] + 1e-8 or scale + 1e-8 < minimum_scale:
                 continue
-            layout = arrange_dimensions(dimensions, bounds, (w, h), scale, openings)
-            occupancy = width * scale / w
-            score = (len(layout["conflicts"]), -occupancy, w * h)
-            candidate = (score, paper, scale, layout)
-            if best is None or score < best[0]:
-                best = candidate
-            if not layout["conflicts"] and (occupancy >= .67 or requested_paper):
+            layout = arrange_dimensions(dimensions, bounds, PAPER_MM[paper], scale, openings, outline)
+            if not layout["conflicts"]:
                 return paper, scale, layout
-    if best is None:
-        raise ValueError("SHEET_METAL_SINGLE_SHEET_LAYOUT_DOES_NOT_FIT")
-    return best[1:]
+            count = len(layout["conflicts"])
+            if best_blocked is None or count < best_blocked[0]:
+                best_blocked = (count, paper, scale, layout["conflicts"][0])
+    detail = (f" Closest layout: {best_blocked[1]} at {best_blocked[2]:g}, "
+              f"{best_blocked[0]} conflict(s), including {best_blocked[3]}." if best_blocked
+              else f" Envelope {width:.3f} x {height:.3f} mm, minimum readable scale {minimum_scale:.4g}.")
+    raise ValueError(f"SHEET_METAL_SINGLE_SHEET_LAYOUT_DOES_NOT_FIT. Available GB formats: {available}.{detail}")
 
 
-def _gb_format(sw, sheet, paper):
+def _gb_formats(sw, sheet):
     current = Path(r(sheet, "GetTemplateName") or ".")
     root = Path(os.environ["ProgramData"]) / "SOLIDWORKS" / f"SOLIDWORKS {int(str(r(sw, 'RevisionNumber')).split('.')[0]) + 1992}" / "lang"
     eastern = root / "Chinese-Simplified" / "sheetformat"
-    directories = (current.parent, eastern)
-    name = f"{paper.lower().removesuffix('p')} - gb.slddrt"
-    for directory in directories:
-        candidate = directory / name
-        if candidate.is_file():
-            return candidate
-    raise ValueError(f"Native GB sheet format not found: {name}")
+    directories = tuple(dict.fromkeys((current.parent, eastern, *sorted(root.glob("*/sheetformat")))))
+    formats = {}
+    for paper in PAPER_MM:
+        name = f"{paper.lower().removesuffix('p')} - gb.slddrt"
+        for directory in directories:
+            candidate = directory / name
+            if candidate.is_file():
+                formats[paper] = candidate
+                break
+    return formats
 
 
-def _set_sheet(sw, drawing, paper, scale):
+def _set_sheet(sw, drawing, paper, scale, template):
     sheet = r(drawing, "GetCurrentSheet")
     sheet.SetName("展开图")
-    template = _gb_format(sw, sheet, paper)
     drawing._FlagAsMethod("SetupSheet6")
     numerator, denominator = (1., 1. / scale) if scale <= 1 else (scale, 1.)
     if not r(drawing, "SetupSheet6", r(sheet, "GetName"), PAPER_CODES[paper], 12,
@@ -263,12 +312,57 @@ def _center_mark_entries(view):
         mark = _optional(mark, "GetNext")
 
 
-def _slot_arm_geometry(segment):
+class _CenterMarkFrame:
+    """Convert between native center-mark sketch coordinates and the rotated view."""
+
+    def __init__(self, view):
+        angle = r(view, "Angle")
+        self.cosine, self.sine = math.cos(angle), math.sin(angle)
+        self.scale = r(view, "ScaleDecimal")
+        self.origin = r(view, "Position")[:2]
+        self.translation = r(r(view, "ModelToViewTransform"), "ArrayData")[9:11]
+
+    def _rotate_to_view(self, xy):
+        x, y = xy
+        return self.cosine * x - self.sine * y, self.sine * x + self.cosine * y
+
+    def from_projected(self, projected_mm):
+        # _projection retains the view rotation but omits scale and translation.
+        x, y = tuple(v / 1000 + (t - p) / self.scale
+                     for v, t, p in zip(projected_mm, self.translation, self.origin))
+        return self.cosine * x + self.sine * y, -self.sine * x + self.cosine * y
+
+    def to_sheet(self, local_m):
+        return tuple(p + v * self.scale for p, v in zip(self.origin, self._rotate_to_view(local_m)))
+
+    def arm_axis(self, start, end):
+        delta_x, delta_y = self._rotate_to_view((end[0] - start[0], end[1] - start[1]))
+        # The vertical arm controls X and the horizontal arm controls Y.
+        return 0 if abs(delta_x) < abs(delta_y) else 1
+
+
+def _validate_slot_center(slot_id, annotation, expected, actual):
+    distance = math.dist(expected, actual)
+    if not distance < _SLOT_CENTER_TOLERANCE_M:
+        check, reason = "position", "mark is outside the whole-slot center tolerance"
+    elif (annotation_type := r(annotation, "GetType")) != 13:
+        check, reason = "annotation_type", f"expected native center mark type 13, got {annotation_type}"
+    elif (attached_count := r(annotation, "GetAttachedEntityCount3")) < 1:
+        check, reason = "attachment_count", f"expected at least one attached entity, got {attached_count}"
+    elif r(annotation, "IsDangling"):
+        check, reason = "dangling", "center mark is dangling"
+    else:
+        return
+    raise RuntimeError(
+        f"{slot_id}: native slot center validation failed [{check}]: {reason}; "
+        f"expected_local_m={expected}, actual_local_m={actual}, "
+        f"distance_m={distance:.9g}, tolerance_m={_SLOT_CENTER_TOLERANCE_M:.9g}"
+    )
+
+
+def _slot_arm_geometry(segment, frame):
     start, end = _slot_arm_endpoints(segment)
-    delta = [abs(u - v) for u, v in zip(start, end)]
-    # The vertical arm controls X and the horizontal arm controls Y.
-    axis = 0 if delta[0] < delta[1] else 1
-    return axis, tuple((u + v) / 2 for u, v in zip(start, end))
+    return frame.arm_axis(start, end), tuple((u + v) / 2 for u, v in zip(start, end))
 
 
 def _slot_arm_endpoints(segment):
@@ -286,14 +380,12 @@ def _slot_center_arms(drawing, view, openings, outline):
     data = r(selection, "CreateSelectData")
     data.View = view
     ext = r(drawing, "Extension")
-    scale = r(view, "ScaleDecimal")
-    view_xy = r(view, "Position")
-    offset = r(r(view, "ModelToViewTransform"), "ArrayData")[9:11]
+    frame = _CenterMarkFrame(view)
     entries = list(_center_mark_entries(view))
     evidence = {}
     for opening in slots:
-        local = tuple(x / 1000 + (t - p) / scale for x, t, p in zip(opening.center, offset, view_xy))
-        matches = [entry for entry in entries if math.dist(local, entry[2]) < 1e-5]
+        local = frame.from_projected(opening.center)
+        matches = [entry for entry in entries if math.dist(local, entry[2]) < _SLOT_CENTER_TOLERANCE_M]
         if not matches:
             cap = next(edge.ref for edge in opening.edges if edge.center)
             r(drawing, "ClearSelection2", True)
@@ -308,15 +400,14 @@ def _slot_center_arms(drawing, view, openings, outline):
         if len(matches) != 1:
             raise RuntimeError(f"{opening.id}: ambiguous native slot centers")
         _, ann, pt = matches[0]
-        if math.dist(local, pt) >= 1e-5 or r(ann, "GetType") != 13 or r(ann, "GetAttachedEntityCount3") < 1 or r(ann, "IsDangling"):
-            raise RuntimeError(f"{opening.id}: center mark does not resolve to the entire slot")
+        _validate_slot_center(opening.id, ann, local, pt)
         evidence[opening.id] = {"mark_name": r(ann, "GetName"), "center_local_m": pt,
                                 "center_projected_mm": opening.center}
 
     # SolidWorks exposes the shared native mark sketch through a dimension's
     # attachment. Discover it once, then use its real directional arms.
     pt = evidence[slots[0].id]["center_local_m"]
-    x, y = (v + q * scale for v, q in zip(view_xy, pt))
+    x, y = frame.to_sheet(pt)
     vertex = max((p for edge in outline for p in (edge.start, edge.end) if p),
                  key=lambda p: abs(p.xy[0] - slots[0].center[0]))
     r(drawing, "ClearSelection2", True)
@@ -343,7 +434,7 @@ def _slot_center_arms(drawing, view, openings, outline):
     for segment in segments:
         if r(segment, "GetType") != 0:
             continue
-        axis, midpoint = _slot_arm_geometry(segment)
+        axis, midpoint = _slot_arm_geometry(segment, frame)
         for slot_id, info in evidence.items():
             if math.dist(midpoint, info["center_local_m"]) < 1e-6:
                 if (slot_id, axis) in arms:
@@ -426,10 +517,10 @@ def _native_dimensions(drawing, view, layout, slot_arms=None, slot_marks=None, *
     return created, failed
 
 
-def _native_title(drawing, requested, default_number):
+def _native_title(drawing, requested):
     """Fill existing GB notes via drawing properties, leaving the part read-only."""
     manager = r(drawing, "Extension").CustomPropertyManager("")
-    values = {"代号": requested.get("drawingNumber") or default_number,
+    values = {"代号": requested.get("drawingNumber"),
               "名称": requested.get("name"), "第X张": "1", "共X张": "1",
               "材料": requested.get("material")}
     sheet_view = r(drawing, "GetFirstView")
@@ -459,6 +550,7 @@ def _audit_drawing(drawing, config, expected, settings=None):
     if (slot_rows or any("native_refs" in row for row in expected)) and not r(drawing, "ActivateView", r(view, "Name")):
         raise RuntimeError("Cannot activate the view to verify slot attachments")
     marks_by_name = {r(ann, "GetName"): (ann, pt) for _, ann, pt in _center_mark_entries(view)} if slot_rows else {}
+    frame = _CenterMarkFrame(view) if slot_rows else None
     ext = r(drawing, "Extension")
     precision_evidence = None
     if settings is not None:
@@ -468,6 +560,9 @@ def _audit_drawing(drawing, config, expected, settings=None):
                               "valid": all(n == settings.get("linear", 2) for n in options)
                               and trailing == (1 if settings.get("trailingZeros", "show") == "show" else 2)}
     native = {}
+    bend_categories = {"bend-edge", "bend-end"}
+    bends = (_read_bend_lines(view, _projection(view))
+             if any(row.get("native_refs") and row["category"] in bend_categories for row in expected) else ())
     display = r(view, "GetFirstDisplayDimension5")
     while display is not None:
         ann = r(display, "GetAnnotation")
@@ -484,10 +579,16 @@ def _audit_drawing(drawing, config, expected, settings=None):
         entities = r(ann, "GetAttachedEntities3") or () if ("native_refs" in row or row.get("slot_references")) else ()
         if "native_refs" in row:
             current = [_persistent_ref(ext, entity) if entity is not None else None for entity in entities]
-            native[key].update(native_refs=current, references_match=_attachments_match(ext, row["native_refs"], current))
+            if row["category"] in bend_categories:
+                types = tuple(r(ann, "GetAttachedEntityTypes") or ())
+                match = _bend_attachments_match(ext, row, current, entities, types, bends)
+                native[key]["reference_check"] = "persistent_board_vertex_and_native_bend_endpoint"
+            else:
+                match = _attachments_match(ext, row["native_refs"], current)
+            native[key].update(native_refs=current, references_match=match)
         if row.get("slot_references"):
             types = tuple(r(ann, "GetAttachedEntityTypes") or ())
-            arms = [_slot_arm_geometry(entity) for entity, kind in zip(entities, types)
+            arms = [_slot_arm_geometry(entity, frame) for entity, kind in zip(entities, types)
                     if kind == 24 and entity is not None]
             matches = []
             for ref in row["slot_references"]:
@@ -682,8 +783,104 @@ def separate_pdf_label_collisions(drawing, created, audit, rendering, opening_bo
     return changes
 
 
+def _same_native_dimensions(before, after):
+    fields = ("attached", "dangling", "precision", "precision_setting", "show_trailing_zeroes",
+              "prefix", "references_match", "slot_mark_attachments")
+    a, b = (audit["native_dimensions"] for audit in (before, after))
+    return a.keys() == b.keys() and all(
+        math.isclose(row["number_mm"], b[name]["number_mm"], rel_tol=0, abs_tol=1e-8)
+        and all(row.get(field) == b[name].get(field) for field in fields)
+        for name, row in a.items())
+
+
+def _refine_reopened_slots(session, drawing, drawing_path, pdf_path, config, created,
+                           settings, openings, features, paper_mm, baseline, rendering,
+                           *, focus_pairs=None):
+    """Apply one screened joint candidate and keep the saved baseline on regression."""
+    from tempfile import TemporaryDirectory
+
+    from scripts.sw_export import export_to_pdf
+
+    sw = session.sw
+
+    def reopen(read_only):
+        return activate_document(sw, session.open(str(drawing_path), read_only=read_only, silent=True))
+
+    def view_of(model):
+        return _items(r(r(model, "GetCurrentSheet"), "GetViews"))[0]
+
+    original_view = view_of(drawing)
+    original_layout = audit_slot_layout(original_view, created, openings, features, paper_mm, rendering)
+    before = layout_quality(baseline, original_layout, rendering)
+    original_count = len(original_layout["findings"])
+    if not any(before[1]) and not before[2]:
+        return drawing, baseline, rendering, original_layout, [], None
+
+    def validate_candidate(model, pdf_preview):
+        r(model, "ForceRebuild3", False)
+        if not save_document(model):
+            raise RuntimeError("Could not save layout candidate")
+        session.close(model)
+        model = reopen(True)
+        audit = _audit_drawing(model, config, created, settings)
+        if not export_to_pdf(model, pdf_preview, sw_app=sw):
+            raise RuntimeError("Could not export layout candidate preview")
+        pdf = _rendering_audit(pdf_preview, audit)
+        layout = audit_slot_layout(view_of(model), created, openings, features, paper_mm, pdf)
+        unchanged = _same_native_dimensions(baseline, audit)
+        new_contacts = new_pdf_text_contacts(original_layout, layout)
+        result = {"before": original_count, "after": len(layout["findings"]),
+                  "accepted": unchanged and not new_contacts and layout_improves(before, layout_quality(audit, layout, pdf)),
+                  "classification_before": original_layout["classification_counts"],
+                  "classification_after": layout["classification_counts"],
+                  "native_unchanged": unchanged,
+                  "new_pdf_text_contacts": [{"dimensions": sorted(names), "classification": kind}
+                                            for names, kind in sorted(new_contacts, key=lambda item: (sorted(item[0]), item[1]))]}
+        return model, audit, pdf, layout, result, new_contacts
+
+    with TemporaryDirectory(prefix="slot_pair_", dir=drawing_path.parent) as temp:
+        checkpoint = Path(temp) / "baseline.slddrw"
+        preview = Path(temp) / "candidate.pdf"
+        session.close(drawing)
+        shutil.copy2(drawing_path, checkpoint)
+        drawing = reopen(False)
+        view = view_of(drawing)
+        r(drawing, "ActivateView", r(view, "Name"))
+        r(drawing, "ForceRebuild3", False)
+        joint_moves = apply_joint_layout(view, created, openings, features, paper_mm, original_layout, rendering,
+                                         focus_pairs=focus_pairs)
+        moves = joint_moves
+        if not moves and focus_pairs is None and not rendering["collisions"]:
+            moves = refine_slot_pairs(view, created, openings, features, paper_mm)
+        if not moves:
+            session.close(drawing)
+            return reopen(True), baseline, rendering, original_layout, [], {"before": original_count, "accepted": False}
+        drawing, candidate, candidate_pdf, candidate_layout, result, new_contacts = validate_candidate(drawing, preview)
+        if joint_moves:
+            result["joint_candidate"] = joint_moves
+        retry = unaffected_joint_moves(joint_moves, new_contacts) if result["native_unchanged"] and new_contacts else []
+        if retry:
+            initial_trial = result
+            session.close(drawing)
+            shutil.copy2(checkpoint, drawing_path)
+            drawing = reopen(False)
+            view = view_of(drawing)
+            r(drawing, "ActivateView", r(view, "Name"))
+            reapply_joint_moves(view, retry)
+            preview = Path(temp) / "reduced.pdf"
+            drawing, candidate, candidate_pdf, candidate_layout, result, _ = validate_candidate(drawing, preview)
+            result.update(initial_trial=initial_trial, joint_candidate=retry)
+            moves = retry
+        if result["accepted"]:
+            os.replace(preview, pdf_path)
+            return drawing, candidate, candidate_pdf, candidate_layout, moves, result
+        session.close(drawing)
+        shutil.copy2(checkpoint, drawing_path)
+        return reopen(True), baseline, rendering, original_layout, [], result
+
+
 def generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_path):
-    from scripts.sw_drawing import add_view
+    from scripts.sw_drawing import add_view, resolve_title_block_fields
     from scripts.sw_export import export_to_pdf
     from scripts.sw_read_guard import SolidWorksReadGuard
     from scripts.sw_rename_copy import _sha256
@@ -721,8 +918,10 @@ def generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_
         _optional(view, "ShowSheetMetalBendNotes", False)
         outline, openings, bends, bounds, unsupported = read_existing_flat_view(view)
         dimensions, groups, shape_issues = select_dimensions(outline, openings, bends, bounds, slot_centers=slot_centers)
-        paper, scale, layout = _choose_paper(bounds, dimensions, openings, spec.get("paperSize"), spec.get("scale"))
-        sheet, template = _set_sheet(sw, drawing, paper, scale)
+        formats = _gb_formats(sw, r(drawing, "GetCurrentSheet"))
+        paper, scale, layout = _choose_paper(bounds, dimensions, openings, spec.get("paperSize"), spec.get("scale"),
+                                             outline=outline, available_formats=formats)
+        sheet, template = _set_sheet(sw, drawing, paper, scale, formats[paper])
         if settings is not None:
             _set_dimension_defaults(drawing, settings)
         view.UseSheetScale = 1
@@ -731,7 +930,8 @@ def generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_
             view.ScaleDecimal = scale
         _place_view(view, tuple(v / 1000 for v in layout["center_mm"]))
         sheet.CustomPropertyView = r(view, "Name")
-        title_fields = _native_title(drawing, spec.get("titleBlock") or {}, source.stem)
+        title_values, title_evidence = resolve_title_block_fields(model, spec.get("titleBlock") or {})
+        title_fields = _native_title(drawing, title_values)
         r(drawing, "ForceRebuild3", False)
         if not save_document(drawing, drawing_path):
             raise RuntimeError("Cannot save initial existing-flat drawing")
@@ -778,8 +978,14 @@ def generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_
                 rendering = _rendering_audit(pdf_path, audit)
                 if slot_centers:
                     _flag_slot_label_intrusions(rendering, created, openings, bounds, layout, scale)
-        final_view = _items(r(r(drawing, "GetCurrentSheet"), "GetViews"))[0]
-        slot_layout_audit = audit_slot_layout(final_view, created, openings, features, PAPER_MM[paper]) if features else None
+        slot_layout_audit = refinement = None
+        if features:
+            drawing, audit, rendering, slot_layout_audit, moves, refinement = _refine_reopened_slots(
+                session, drawing, drawing_path, pdf_path, state["configuration"], created,
+                settings, openings, features, PAPER_MM[paper], audit, rendering,
+            )
+            slot_layout_moves.extend(moves)
+            _flag_slot_label_intrusions(rendering, created, openings, bounds, layout, scale)
         after = _saved_geometry(model, require_sheet_metal=sheet_metal)
         if after != state:
             raise RuntimeError(f"Existing-flat source state changed: before={state}, after={after}")
@@ -792,10 +998,12 @@ def generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_
               "outline": [[e.start.xy, e.end.xy] for e in outline if e.start and e.end],
               "openings": [{"id": f.id, "kind": f.kind, "center_mm": f.center, "size_mm": f.size} for f in openings],
               "created": created, "failed": failed, "unsupported": unsupported + shape_issues, "title_fields": title_fields,
+              "title_property_evidence": title_evidence,
               "native_audit": audit, "layout_issues": layout["conflicts"], "coverage": coverage,
+              "necessity_review": review_dimension_plan(created, openings),
               "pdf_rendering": rendering, "label_reflow": label_changes,
               "feature_annotation_groups": features, "slot_layout_moves": slot_layout_moves, "slot_layout_audit": slot_layout_audit,
-              "center_marks": marks, "slot_center_marks": slot_marks, "outputs": {"slddrw": str(drawing_path), "pdf": str(pdf_path),
+              "center_marks": marks, "slot_center_marks": slot_marks, "reopened_slot_refinement": refinement, "outputs": {"slddrw": str(drawing_path), "pdf": str(pdf_path),
                                                    "source_copy": str(dependency), "report": str(report_path)}}
     report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     return result

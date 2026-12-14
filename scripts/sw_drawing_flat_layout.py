@@ -1,7 +1,7 @@
 """Dimension selection and paper layout for a single existing-flat projection."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 import math
 
@@ -264,6 +264,108 @@ def select_dimensions(outline, openings, bends, bounds, *, slot_centers=False):
     return dimensions, rows, unsupported
 
 
+def review_dimension_plan(rows, openings, *, protected=()):
+    """Find recoverable constraints. Shared stations require explicit row labels on the drawing."""
+    protected = set(protected)
+    features = {f.id: f for f in openings}
+    seen, shared, graph = {}, {}, defaultdict(list)
+    reductions, repeats = [], []
+    locations = {"opening-cross-edge", "opening-edge", "array-edge"}
+    sizes = {"slot-size", "slot-width", "hole-size", "array-pitch", "equal-pitch-span"}
+
+    def guarded(row):
+        return (row["id"] in protected or row.get("tolerance") or row.get("functional")
+                or row.get("precision_setting", -2) != -2 or row["category"].startswith("bend-"))
+
+    def stations(row):
+        axis = row["axis"]
+        return tuple((axis, round(p[axis], 6)) for p in row["anchor_mm"])
+
+    # An explicit common row must cover a run of centres, not just two coincident ordinates.
+    for row in rows:
+        if row["category"] != "opening-cross-edge" or guarded(row) or row.get("prefix") or not row["members"]:
+            continue
+        axis = row["axis"]
+        members = [features.get(m) for m in row["members"]]
+        datum, station = stations(row)
+        if len(members) < 3 or not all(f and abs(f.center[axis] - station[1]) < 1e-6 for f in members):
+            continue
+        if len({round(f.center[1-axis], 6) for f in members}) != len(members):
+            continue
+        shared.setdefault(station, (datum, row))
+
+    def record(row, reason, witnesses):
+        reductions.append({"id": row["id"], "reason": reason, "covered_by": witnesses,
+                           "axis": row["axis"], "members": row["members"],
+                           "anchor_mm": row["anchor_mm"], "value_mm": row["value_mm"]})
+
+    def path(start, end):
+        queue = deque([(start, [])])
+        visited = {start}
+        while queue:
+            node, route = queue.popleft()
+            for nxt, key in graph[node]:
+                if nxt == end:
+                    return route + [key]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append((nxt, route + [key]))
+        return []
+
+    # Keep the full outline and array spans ahead of companion row distances.
+    ordered = sorted(rows, key=lambda d: (d["category"] == "center-chain", d["category"] in locations))
+    for row in ordered:
+        kind = row["category"]
+        if guarded(row):
+            continue
+        refs = row.get("native_refs") or ()
+        key = (kind, row["axis"], tuple(sorted(refs)) if refs and all(refs) else (),
+               row.get("prefix", ""), tuple(sorted(row["members"])))
+        if key[2] and (kind in locations | sizes or kind == "center-chain"):
+            previous = seen.setdefault(key, row)
+            if previous is not row and abs(previous["value_mm"] - row["value_mm"]) < 1e-6:
+                record(row, "same_native_entities", [previous["id"]])
+                continue
+        if row["kind"] != "linear" or len(row["anchor_mm"]) != 2 or row.get("prefix"):
+            continue
+        a, b = stations(row)
+        if a == b or abs(abs(a[1] - b[1]) - row["value_mm"]) > 1e-5:
+            continue
+        if kind in locations and b in shared:
+            datum, keeper = shared[b]
+            if (a == datum and keeper is not row and row["members"]
+                    and all(m in features for m in row["members"])
+                    and any(math.dist(features[m].center, row["anchor_mm"][1]) <= max(features[m].size)/2
+                            and abs(features[m].center[row["axis"]] - b[1]) < 1e-6 for m in row["members"])):
+                record(row, "common_row_datum", [keeper["id"]])
+                continue
+        if kind in {"center-chain", "array-pitch"} and a in shared and b in shared:
+            witnesses = [shared[node][1]["id"] for node in (a, b)]
+            route = path(a, b)
+            if route and kind == "center-chain" and len(row["members"]) == 2 and all(
+                    m in features and abs(features[m].center[row["axis"]] - node[1]) < 1e-6
+                    for m, node in zip(row["members"], (a, b))):
+                record(row, "closed_chain_common_rows", list(dict.fromkeys(route + witnesses)))
+                continue
+        if kind in {"overall", "outline-width", "outline-step", "array-pitch"} or (
+                b in shared and shared[b][1] is row):
+            graph[a].append((b, row["id"]))
+            graph[b].append((a, row["id"]))
+
+    # Mirrored chains can have distinct machining targets. Record them without deleting their constraints.
+    parallels = {}
+    for row in rows:
+        if row["category"] not in {"center-chain", "equal-pitch-span", "array-pitch"}:
+            continue
+        key = (row["category"], tuple(sorted(stations(row))), row["prefix"])
+        first = parallels.setdefault(key, row)
+        if first["group"] != row["group"] and first["members"] != row["members"]:
+            repeats.append([first["id"], row["id"]])
+    used = {key for item in reductions if item["reason"] != "same_native_entities" for key in item["covered_by"]}
+    return {"reductions": reductions, "parallel_review": repeats,
+            "common_rows": [row["id"] for _, row in shared.values() if row["id"] in used]}
+
+
 def _pitch(values):
     if len(values) < 2:
         return None
@@ -288,103 +390,237 @@ def _aligned_runs(family):
         yield axis, sorted(line, key=lambda f: f.center[axis])
 
 
-def arrange_dimensions(dimensions, bounds, paper_mm, scale, openings=()):
-    """Pack aligned runs in shared lanes and reserve inner space for local callouts."""
+_LOCAL = {"hole-size", "slot-size", "slot-width", "array-pitch", "array-edge",
+          "opening-cross-edge", "bend-edge", "bend-end", "fillet", "cutout-radius", "chamfer"}
+_OUTER = {"overall", "outline-width"}
+_PRIORITY = {"slot-size": 0, "slot-width": 0, "hole-size": 0, "array-pitch": 0, "array-edge": 1,
+             "opening-cross-edge": 1, "bend-edge": 1, "bend-end": 1,
+             "outline-step": 2, "outline-width": 4, "overall": 5}
+
+
+def _paper_point(point, scale, offset):
+    return tuple(value * scale + origin for value, origin in zip(point, offset))
+
+
+def _ordered_bundles(dimensions):
+    bundles = defaultdict(list)
+    for dimension in dimensions:
+        aligned = dimension.category in {"center-chain", "equal-pitch-span", "opening-edge"} and dimension.group
+        key = ((dimension.axis, dimension.side, dimension.group) if aligned else (len(bundles),))
+        bundles[key].append(dimension)
+    return sorted(bundles.values(), key=lambda bundle: min(_PRIORITY.get(d.category, 3) for d in bundle))
+
+
+def _planning_text_width(dimension):
+    digits = max(len(f"{dimension.value:.3f}"), len(f"{dimension.value:.5f}".rstrip("0").rstrip(".")))
+    return max(8., 2.2 * (len(dimension.prefix) + digits
+                          + (dimension.kind != "linear")))
+
+
+def _paper_marks(dimension, xy, scale, offset, text_width):
+    """Estimate initial label, leaders and linework in paper millimetres."""
+    x, y = xy
+    anchors = [_paper_point(a.xy, scale, offset) for a in dimension.anchors]
+    axis, cross = dimension.axis, 1 - dimension.axis
+    vertical = dimension.kind == "linear" and axis == 1
+    half_x, half_y = (3.2, text_width / 2) if vertical else (text_width / 2, 3.2)
+    box = (x - half_x, y - half_y, x + half_x, y + half_y)
+    if dimension.kind != "linear":
+        direction = 1 if x >= anchors[0][0] else -1
+        landing = (x - direction * half_x, y - 3.2)
+        return box, ((anchors[0], landing), (landing, (x + direction * half_x, landing[1])))
+
+    def on_lane(value):
+        return (value, xy[cross]) if axis == 0 else (xy[cross], value)
+
+    ends = [a[axis] for a in anchors]
+    line = (on_lane(min(*ends, xy[axis] - text_width / 2)),
+            on_lane(max(*ends, xy[axis] + text_width / 2)))
+    return box, (line, *((anchor, on_lane(anchor[axis])) for anchor in anchors))
+
+
+def _stroke_hits(line, box):
+    """Clip a segment to a box padded by a small paper clearance."""
+    lower, upper = 0., 1.
+    for axis in (0, 1):
+        a, b = line[0][axis], line[1][axis]
+        lo, hi = box[axis] - .35, box[axis + 2] + .35
+        delta = b - a
+        if abs(delta) < 1e-7:
+            if a < lo or a > hi:
+                return False
+        else:
+            near, far = sorted(((lo - a) / delta, (hi - a) / delta))
+            lower, upper = max(lower, near), min(upper, far)
+            if lower > upper:
+                return False
+    return True
+
+
+def _outer_stations(axis, along, outline, bounds):
+    local = []
+    for a, b in outline:
+        lo, hi = sorted((a[axis], b[axis]))
+        if lo <= along <= hi and hi - lo > .001:
+            fraction = (along - a[axis]) / (b[axis] - a[axis])
+            local.append(a[1 - axis] + fraction * (b[1 - axis] - a[1 - axis]))
+    return (min(local), max(local)) if len(local) >= 2 else (bounds[1 - axis], bounds[3 - axis])
+
+
+def arrange_dimensions(dimensions, bounds, paper_mm, scale, openings=(), outline=()):
+    """Allocate four paper regions while preserving dimension objects and their output order."""
+    dimensions = tuple(dimensions)
     w, h = paper_mm
     x0, y0, x1, y1 = bounds
     offset = ((w - (x1 - x0) * scale) / 2 - x0 * scale,
               (h - (y1 - y0) * scale) / 2 + 12 - y0 * scale)
     paper_bounds = tuple(v * scale + offset[i % 2] for i, v in enumerate(bounds))
-    lanes = defaultdict(list)
-    inner_boxes = []
-    inner_lines = []
-    feature_boxes = [tuple((f.center[i % 2] + (-1 if i < 2 else 1) * f.size[i % 2] / 2) * scale
-                           + offset[i % 2] for i in range(4)) for f in openings]
-    placed = []
-    bundles = defaultdict(list)
-    for d in dimensions:
-        aligned = d.category in ("center-chain", "equal-pitch-span", "opening-edge") and d.group
-        key = (d.axis, d.side, d.group, "run") if aligned else (d.axis, d.side, len(bundles), d.category)
-        bundles[key].append(d)
-    priority = {"slot-size": 0, "slot-width": 0, "hole-size": 0, "array-pitch": 0, "array-edge": 1, "opening-cross-edge": 1,
-                "bend-edge": 1, "bend-end": 1, "outline-step": 2, "outline-width": 4, "overall": 5}
-    for (axis, side, _, _), bundle in sorted(bundles.items(), key=lambda item: min(priority.get(d.category, 3) for d in item[1])):
-        cross = 1 - axis
-        low, high = paper_bounds[axis], paper_bounds[axis + 2]
-        inner = len(bundle) == 1 and bundle[0].category in (
-            "hole-size", "slot-size", "slot-width", "array-pitch", "array-edge", "opening-cross-edge", "bend-edge", "bend-end", "fillet", "cutout-radius")
-        intervals = []
-        bundle_min = min(a.xy[axis] for d in bundle for a in d.anchors) * scale + offset[axis]
-        bundle_max = max(a.xy[axis] for d in bundle for a in d.anchors) * scale + offset[axis]
+    contour = [(_paper_point(edge.start.xy, scale, offset), _paper_point(edge.end.xy, scale, offset))
+               for edge in outline if edge.start and edge.end]
+    features = {f.id: tuple((f.center[i % 2] + (-1 if i < 2 else 1) * f.size[i % 2] / 2) * scale
+                            + offset[i % 2] for i in range(4)) for f in openings}
+    frame = (19., 14., w - 13., h - 13.)
+    title = (w - 190., 0., w, 67.)
+    bundles = _ordered_bundles(dimensions)
+    intervals = []
+    for bundle in bundles:
+        axis = bundle[0].axis
+        rows = []
+        occupied = []
+        lo, hi = paper_bounds[axis], paper_bounds[axis + 2]
         for d in bundle:
-            points = [a.xy[axis] * scale + offset[axis] for a in d.anchors]
-            mid = sum(points) / len(points)
-            text_w = max(8, 2.2 * (len(d.prefix) + len(f"{d.value:g}") + 1))
-            position = mid
-            if len(points) == 2 and abs(points[0] - points[-1]) < text_w + 3:
-                margin = 5 + text_w / 2
-                near_lower = d.category == "slot-width" and axis == 0 and mid < (low + high) / 2
-                if near_lower or (len(bundle) > 1 and mid - bundle_min < bundle_max - mid):
-                    position = max(min(points) - margin, 18 + text_w / 2)
-                else:
-                    position = min(max(points) + margin, (w, h)[axis] - 17 - text_w / 2)
-            intervals.append((d, min(min(points), position - text_w / 2), max(max(points), position + text_w / 2), position, text_w))
-        if inner:
-            d, start, end, along, text_w = intervals[0]
-            location = sum(a.xy[cross] for a in d.anchors) / len(d.anchors) * scale + offset[cross]
-            base = d.anchors[-1].xy[cross] * scale + offset[cross]
-            if d.category in ("hole-size", "fillet", "cutout-radius"):
-                along += 17 if along < (low + high) / 2 else -17
-            if d.category in ("array-edge", "opening-cross-edge", "bend-edge", "bend-end"):
-                location = base
-            local_direction = side if d.category == "array-pitch" else -side
-            primary = 27 if d.category == "slot-width" else 14
-            for delta in (local_direction * primary, local_direction * (primary + 11), local_direction * (primary + 22), local_direction * (primary + 33),
-                          -local_direction * 13, -local_direction * 24, local_direction * 58,
-                          -local_direction * 35, local_direction * 69, -local_direction * 46):
-                across = location + delta
-                xy = (along, across) if axis == 0 else (across, along)
-                half_x, half_y = (text_w / 2, 3.5) if axis == 0 else (3.5, text_w / 2)
-                box = (xy[0] - half_x, xy[1] - half_y, xy[0] + half_x, xy[1] + half_y)
-                line = (start, across - .25, end, across + .25) if axis == 0 else (across - .25, start, across + .25, end)
-                if (paper_bounds[cross] + 5 < across < paper_bounds[cross + 2] - 5
-                        and low + 5 < along < high - 5
-                        and not any(_intersects(box, b, 2) or _intersects(line, b, 1) for b in inner_boxes)
-                        and not any(_intersects(box, b, 1) for b in inner_lines)
-                        and not any(_intersects(box, b, 1) or (d.category != "hole-size" and _intersects(line, b, .5))
-                                    for b in feature_boxes)):
-                    inner_boxes.append(box)
-                    inner_lines.append(line)
-                    placed.append((d, xy))
-                    break
-            else:
-                inner = False
-        if inner:
-            continue
-        start = min(row[1] for row in intervals)
-        end = max(row[2] for row in intervals)
-        ledger = lanes[axis, side]
-        outside = paper_bounds[cross + (2 if side > 0 else 0)]
-        level = 0
-        for level, used in enumerate(ledger):
-            if all(end + 3 < a or start - 3 > b for a, b in used):
-                break
+            points = [_paper_point(a.xy, scale, offset)[axis] for a in d.anchors]
+            text_width = _planning_text_width(d)
+            along = sum(points) / len(points)
+            if len(points) == 2 and abs(points[0] - points[-1]) < text_width + 3:
+                sign = -1 if along < (lo + hi) / 2 else 1
+                along = (min(points) if sign < 0 else max(points)) + sign * (5 + text_width / 2)
+            half = text_width / 2
+            low, high = frame[axis] + half, frame[axis + 2] - half
+            along = min(max(along, low), high)
+            if occupied:
+                stations = [along, *(p for a, b in occupied for p in (a - half - 1.5, b + half + 1.5)
+                                     if low <= p <= high)]
+                along = min(stations, key=lambda p: (
+                    sum(p + half + 1 >= a and p - half - 1 <= b for a, b in occupied), abs(p - along)))
+            occupied.append((along - half, along + half))
+            rows.append((d, along, text_width))
+        intervals.append(rows)
+
+    marks = []
+    placements = {}
+    lane_max = defaultdict(lambda: -1)
+    outer_limits = {}
+    owners_by_dimension = {}
+    for d in dimensions:
+        points = [_paper_point(a.xy, scale, offset) for a in d.anchors]
+        owners = {a.slot_id for a in d.anchors if a.slot_id}
+        if d.owner_id:
+            owners.add(d.owner_id)
+        for key in d.members:
+            if key in features and any(all(features[key][i] - .1 <= xy <= features[key][i + 2] + .1
+                                           for i, xy in enumerate(point)) for point in points):
+                owners.add(key)
+        owners_by_dimension[id(d)] = owners
+
+    def estimate(rows, positions):
+        result = []
+        for (d, _, text), point in zip(rows, positions):
+            box, strokes = _paper_marks(d, point, scale, offset, text)
+            result.append((box, strokes, owners_by_dimension[id(d)]))
+        return result
+
+    def quality(proposed):
+        outside = labels = intrusions = 0
+        for index, (box, strokes, owners) in enumerate(proposed):
+            outside += int(any(box[i] < frame[i] or box[i + 2] > frame[i + 2] for i in (0, 1))
+                           or _intersects(box, title, 0)
+                           or any(_stroke_hits(stroke, title) for stroke in strokes))
+            for prior, prior_strokes, _ in (*marks, *proposed[:index]):
+                labels += int(_intersects(box, prior, 1))
+                intrusions += int(any(_stroke_hits(stroke, prior) for stroke in strokes))
+                intrusions += int(any(_stroke_hits(stroke, box) for stroke in prior_strokes))
+            for key, feature in features.items():
+                intrusions += int(_intersects(box, feature, .6))
+                if key not in owners:
+                    intrusions += int(any(_stroke_hits(stroke, feature) for stroke in strokes))
+        return outside, labels, intrusions
+
+    def lane_positions(rows, side, level):
+        axis = rows[0][0].axis
+        edge = paper_bounds[1 - axis + (2 if side > 0 else 0)]
+        across = edge + side * (9 + 9 * level)
+        return tuple((along, across) if axis == 0 else (across, along) for _, along, _ in rows)
+
+    # Locate chains as units, then assign overall dimensions farther out on their selected sides.
+    local = [i for i, rows in enumerate(intervals) if len(rows) == 1 and rows[0][0].category in _LOCAL]
+    for index in sorted((i for i in range(len(bundles)) if i not in local),
+                        key=lambda i: (bundles[i][0].category in _OUTER, i)):
+        rows = intervals[index]
+        dimension = rows[0][0]
+        axis, preferred = dimension.axis, dimension.side
+        outer = dimension.category in _OUTER
+        candidates = []
+        for side in (preferred, -preferred):
+            start = lane_max[axis, side] + 1 if outer else 0
+            for level in range(start, max(start + 1, min(12, lane_max[axis, side] + 3))):
+                positions = lane_positions(rows, side, level)
+                ink = estimate(rows, positions)
+                fit, clash, intrusion = quality(ink)
+                # Avoid flipping a chain for a marginal gain in an estimated stroke.
+                score = (fit, clash, intrusion + 2 * (side != preferred), level, side != preferred)
+                candidates.append((score, side, level, positions, ink))
+        _, side, level, positions, ink = min(candidates, key=lambda item: item[0])
+        placements[index] = positions
+        marks.extend(ink)
+        lane_max[axis, side] = max(lane_max[axis, side], level)
+        if outer:
+            outer_limits.setdefault((axis, side), positions[0][1-axis])
+
+    # Spread local callouts across nearby spaces. Dense neighborhoods may use either side.
+    for index in local:
+        rows = intervals[index]
+        dimension, along, text = rows[0]
+        axis, cross = dimension.axis, 1 - dimension.axis
+        points = [_paper_point(a.xy, scale, offset) for a in dimension.anchors]
+        center = tuple(sum(p[i] for p in points) / len(points) for i in (0, 1))
+        if dimension.category in {"array-edge", "opening-cross-edge", "bend-edge", "bend-end"}:
+            center = points[-1]
+        edge = _outer_stations(axis, center[axis], contour, paper_bounds)
+        if dimension.kind != "linear":
+            stations = (along + text / 2 + 7, along - text / 2 - 7)
         else:
-            level = len(ledger)
-            ledger.append([])
-        if bundle[0].category in ("overall", "outline-width"):
-            level = len(ledger) - int(not ledger[-1])
-            if level == len(ledger):
-                ledger.append([])
-        ledger[level].append((start, end))
-        across = outside + side * (9 + level * 9)
-        for d, _, _, along, _ in intervals:
-            placed.append((d, (along, across) if axis == 0 else (across, along)))
+            stations = (along, along - 8, along + 8)
+        candidates = []
+        reserve = tuple(outer_limits.items())
+        for side in (dimension.side, -dimension.side):
+            outside = edge[int(side > 0)]
+            across_values = [center[cross] + side * gap for gap in (8., 14., 22., 32.)]
+            if abs(outside - center[cross]) <= 42:
+                across_values.append(outside + side * 6)
+            for across in across_values:
+                for station in stations:
+                    point = (station, across) if axis == 0 else (across, station)
+                    ink = estimate(rows, (point,))
+                    box = ink[0][0]
+                    belt = sum((side > 0 and box[3 - a] >= limit - 4)
+                               or (side < 0 and box[1 - a] <= limit + 4) for (a, side), limit in reserve)
+                    fit, clash, intrusion = quality(ink)
+                    crowd = sum(_intersects(box, prior, 9) for prior, _, _ in marks)
+                    score = fit, belt, clash, intrusion, math.dist(point, center) + crowd * 3
+                    candidates.append((score, point, ink))
+        _, point, ink = min(candidates, key=lambda item: item[0])
+        placements[index] = (point,)
+        marks.extend(ink)
+
+    placed = [(dimension, point) for index, bundle in enumerate(bundles)
+              for dimension, point in zip(bundle, placements[index])]
     conflicts = []
-    for d, (x, y) in placed:
-        if not (19 <= x <= w - 13 and 14 <= y <= h - 13):
+    for d, point in placed:
+        box, strokes = _paper_marks(d, point, scale, offset, _planning_text_width(d))
+        if any(box[i] < frame[i] or box[i + 2] > frame[i + 2] for i in (0, 1)):
             conflicts.append(f"{d.category}: outside usable sheet")
-        if x >= w - 190 and y < 67:
+        if _intersects(box, title, 0) or any(_stroke_hits(stroke, title) for stroke in strokes):
             conflicts.append(f"{d.category}: title block reservation")
     return {"placed": placed, "conflicts": conflicts, "bounds_mm": paper_bounds,
             "center_mm": ((paper_bounds[0] + paper_bounds[2]) / 2, (paper_bounds[1] + paper_bounds[3]) / 2)}

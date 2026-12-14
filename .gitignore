@@ -85,6 +85,13 @@ approvals/
 /.local-validation/
 /artifacts/
 /test-artifacts/
+/.local-drawing/
+/.codex/
+/SolidWorks-MCP-Data/
+*.slddrt
+*.SLDDRT
+*.drwdot
+*.DRWDOT
 *.log
 
 # 公开证据目录：只放行清单/摘要类文本（.json / .md / .csv）。
