@@ -29,6 +29,44 @@ def test_release_mcp_gate_requires_drawing_tools():
     assert {"solidworks_generate_drawing", "solidworks_review_drawing", "solidworks_inspect_drawing"} <= REQUIRED_TOOLS
 
 
+def test_layer_tool_policy_and_explicit_paths(tmp_path, monkeypatch):
+    from policy import Effect, classify
+    from scripts import sw_drawing_layer_workflow
+
+    name = "solidworks_drawing_layers"
+    assert name in REQUIRED_TOOLS
+    assert server._gate.describe(name) is not None
+    assert classify(name)[0] is Effect.WRITE
+    monkeypatch.setattr(server, "_run_locked", lambda operation, response_format: operation())
+    args = server.SolidWorksDrawingLayersInput(action="export_cad", source_path=str(tmp_path / "a.SLDDRW"),
+                                              output_path=str(tmp_path / "a.dwg"))
+    monkeypatch.setattr(sw_drawing_layer_workflow, "drawing_layer_operation",
+                        lambda action, source, destination, **options: {"action": action, "output": destination})
+    result = server.solidworks_drawing_layers(args)
+    assert result["action"] == "export_cad"
+    assert result["output"] == args.output_path
+    assert result["execution"]["loaded_code_sha256"]
+    with pytest.raises(ValueError, match="绝对路径"):
+        server.solidworks_drawing_layers(args.model_copy(update={"source_path": "a.slddrw"}))
+
+
+def test_layer_standard_can_preserve_explicit_template():
+    from scripts.sw_drawing_layers import apply_drawing_standard
+
+    assert apply_drawing_standard(None, {"layerStandard": "template"}) == {"mode": "template"}
+
+
+def test_optional_dwg_converter_unavailable_before_com(tmp_path, monkeypatch):
+    from scripts import sw_drawing_dwg, sw_drawing_layer_workflow
+
+    source = tmp_path / "a.SLDDRW"
+    source.touch()
+    monkeypatch.setattr(sw_drawing_dwg, "find_converter", lambda: None)
+    result = sw_drawing_layer_workflow.drawing_layer_operation("export_cad", source, tmp_path / "out.dwg")
+    assert result["error_code"] == "DRAWING_DWG_CONVERTER_UNAVAILABLE"
+    assert not (tmp_path / "out.dwg").exists()
+
+
 def test_generate_drawing_input_rejects_non_drawing_spec(tmp_path: Path):
     source = tmp_path / "spec.txt"
     source.write_text("{}", encoding="utf-8")

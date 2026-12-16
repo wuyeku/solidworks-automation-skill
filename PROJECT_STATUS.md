@@ -1,6 +1,10 @@
 # Project Status
 
-最后更新：2026-12-14
+最后更新：2026-12-16
+
+LAYER-001 至 LAYER-004 技术验收通过，图层专项结束。本地归档位于 `feature/stage5-93-tools`，以 `4cd5b41` 为归档前基线。未推送远程。
+
+LAYER-004 正式 MCP 默认图纸重开仅七层，4 条原生尺寸关联保持。标准 DXF 和 `template` 模式通过。CAD 标准导出当前限单页，DWG 保留可选转换环境和独立 MCP 验证范围。目标 CAD 字体显示和成图质量仍按实际项目人工审查。见[正式验收结果](docs/VALIDATION/2026-12-16-drawing-layer-export.md#layer-004-正式验收结果)及[首份 A4 模板验证](docs/VALIDATION/2026-12-16-drawing-layers.md#首份-a4-模板验收)。
 
 同日完成[成形件视图基准增量复核](docs/VALIDATION/2026-12-14-formed-views.md#增量基准复核)。已保留四视图原有尺寸，新增视图草图基准和从动尺寸。基准位置为当前配置快照，待人工复核。
 

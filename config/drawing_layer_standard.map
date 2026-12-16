@@ -1,0 +1,17 @@
+[Version]
+SW990001
+
+[Layers]
+0 = 7, 0
+折弯线层 = 7, 2
+虚线层 = 3, 2
+轮廓实线层 = 7, 1
+
+[Entities]
+几何体 [0] = BYLAYER, BYLAYER, 轮廓实线层
+隐藏线 [15] = BYLAYER, BYLAYER, 虚线层
+折弯线向上 [31] = BYLAYER, BYLAYER, 折弯线层
+折弯线向下 [32] = BYLAYER, BYLAYER, 折弯线层
+
+[Colors]
+

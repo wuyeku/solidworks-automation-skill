@@ -4113,6 +4113,41 @@ def _drawing_report_path(output_dir: Path, basename: str) -> Path:
     return output_dir / f"{basename}.json"
 
 
+class SolidWorksDrawingLayersInput(BaseInput):
+    action: Literal["normalize_drawing", "optimize_template", "export_cad"]
+    source_path: str = Field(min_length=1, description="Saved SLDDRW, or DRWDOT when optimizing a template.")
+    output_path: str = Field(min_length=1, description="New absolute SLDDRW, DRWDOT, DXF or DWG path.")
+    font_aliases: dict[str, str] | None = Field(default=None, description="Optional DWG font filename aliases from the source style references.")
+    response_format: ResponseFormat = ResponseFormat.JSON
+
+
+@mcp.tool(
+    name="solidworks_drawing_layers",
+    title="Standardize Drawing Layers and Export CAD",
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_drawing_layers(params: SolidWorksDrawingLayersInput) -> str:
+    """七层标准化已有工程图或 DRWDOT 模板，或导出标准化 DXF 和可选 DWG。保存独立文件，保留原件。"""
+    from scripts.sw_drawing_layer_workflow import drawing_layer_operation
+
+    def op():
+        import hashlib
+        import marshal
+
+        if not all(Path(path).is_absolute() for path in (params.source_path, params.output_path)):
+            raise ValueError("工程图图层工具要求输入和输出使用绝对路径")
+        result = drawing_layer_operation(params.action, params.source_path, params.output_path,
+                                         font_aliases=params.font_aliases)
+        result["execution"] = {
+            "pid": os.getpid(),
+            "loaded_code_path": drawing_layer_operation.__code__.co_filename,
+            "loaded_code_sha256": hashlib.sha256(marshal.dumps(drawing_layer_operation.__code__)).hexdigest(),
+        }
+        return result
+
+    return _run_locked(op, params.response_format)
+
+
 @mcp.tool(
     name="solidworks_generate_drawing",
     title="Generate SolidWorks Engineering Drawing",
@@ -4156,6 +4191,7 @@ def solidworks_generate_drawing(params: SolidWorksGenerateDrawingInput) -> str:
             "mode": result["mode"],
             "manual_review_required": result["manual_review_required"],
             "outputs": result["outputs"],
+            "layer_standard": result.get("layer_standard"),
             "execution": execution,
             "verification": {
                 "paper": result["paper"],

@@ -96,6 +96,7 @@ REQUIRED_TOOLS = {
     "solidworks_inspect_motion_studies",
     "solidworks_validate_motion_study",
     "solidworks_generate_drawing",
+    "solidworks_drawing_layers",
     "solidworks_review_drawing",
     "solidworks_inspect_drawing",
     "solidworks_add_angle_mate",

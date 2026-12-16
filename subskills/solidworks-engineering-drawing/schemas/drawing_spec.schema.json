@@ -19,6 +19,7 @@
     "modelSizeMm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number", "exclusiveMinimum": 0 } },
     "insertModelDimensions": { "type": "boolean" },
     "slotCenterDimensions": { "type": "boolean" },
+    "layerStandard": { "enum": ["project", "template"], "default": "project" },
     "dimensionPrecision": {
       "type": "object",
       "additionalProperties": false,

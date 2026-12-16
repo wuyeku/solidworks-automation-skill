@@ -13,6 +13,8 @@ description: 规划和验收 SolidWorks 工程图、模板、标题栏、BOM、�
 
 已保存为展开状态且要求单页加工图时，选择 `sheetMetal.mode=existing_flat`，按[单页展开加工图流程](../../../subskills/solidworks-engineering-drawing/SKILL.md#已展开零件的单页加工图)核对原生孔距、边距和尺寸链。
 
+用户要求标准化已有图纸、模板或导出 CAD 时，用 `sw_search_tools` 搜索「工程图 图层 标准化」，按 `sw_describe_tool` 返回的 Schema 调用 `solidworks_drawing_layers`。生成工程图默认七层，明确要求保留模板图层时用 `layerStandard=template`。见 [图层标准化工作流](../../../subskills/solidworks-engineering-drawing/SKILL.md#图层标准化)。
+
 ## 工作流
 
 1. 确认源零件或装配体只读。

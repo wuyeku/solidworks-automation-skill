@@ -4061,6 +4061,8 @@ def generate_drawing_from_spec(
     )
     if sheet_setup.get("status") != "pass":
         return {"status": sheet_setup.get("status", "blocked"), "stage": "sheet", "sheetSetup": sheet_setup, "error_code": sheet_setup.get("error_code"), "manual_review_required": True}
+    from scripts.sw_drawing_layers import apply_drawing_standard
+    sheet_setup["layer_standard"] = apply_drawing_standard(drawing_model, spec)
     paper_size = sheet_setup.get("paper_size")
     if paper_size not in PAPER_SIZES:
         return {

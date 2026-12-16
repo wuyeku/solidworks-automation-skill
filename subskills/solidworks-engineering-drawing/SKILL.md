@@ -6,6 +6,17 @@ metadata: { "openclaw": { "os": ["win32"], "requires": { "anyBins": ["python", "
 
 # SolidWorks 工程图生成与审视
 
+## 图层标准化
+
+- 自动出图默认 `DrawingSpec.layerStandard=project`，在创建标注前应用七层及文档默认层。用户明确要求沿用模板图层时设为 `template`。该选项只控制图层标准化。
+- 通过 `sw_search_tools`、`sw_describe_tool` 和 `sw_call_tool` 调用 `solidworks_drawing_layers`，提供绝对路径 `source_path` 和新文件 `output_path`。已有 SLDDRW 选 `normalize_drawing`，DRWDOT 选 `optimize_template`，导出单页图选 `export_cad` 并指定 DXF 或 DWG 扩展名。交付前检查图层、默认层及保存重开结果。
+- 标准 CAD 导出使用 `config/drawing_layer_standard.map`，保留明确归层的原生实体，并恢复导出首选项。对展开视图，从引用配置核对原生 FlatPattern 状态，DXF 以唯一匹配结果补足实际绘制的折弯线层及标准层线宽。待核实的匹配应阻断标准化交付。需要标准化 CAD 时先确认工程图含七层，必要时先标准化副本。
+- DWG 从标准 DXF 通过可选的 AutoCAD 2025 Core Console 转换并重开回读。缺少转换环境时提供 DXF 路径。字体引用来自源图文字样式。旧字体别名经确认后用 `font_aliases` 传入文件名映射，仍需人工确认目标 CAD 的字体显示。单页归层、导出和 DWG 转换的验收以实际回包与文件为准。
+- 使用 `python -m scripts.sw_drawing_layers list_templates` 读取当前 SolidWorks 工程图模板目录。指定单个原始 DRWDOT 和新的 DRWDOT 输出路径后，使用 `optimize_template`。`inspect` 读取现有图层，`configure` 和 `normalize` 写入独立 SLDDRW。
+- 标准层、别名和实体默认层来自 `config/drawing_layer_standard.json`。线宽按文档线宽表的毫米值匹配。若缺少对应档位，先核实模板的线宽设置，避免改变其他实体的打印线宽。
+- 默认出图和模板标准化都先迁移可安全归类的旧层实体，图纸格式内图框和标题栏归入图框层。逐层检查普通实体、图纸格式和已知默认层引用，再调用原生 `DeleteLayer`。无法迁移或 API 拒绝删除的层保留并返回实测原因。模板模式 `layerStandard=template` 沿用模板的分层策略。模板交付须确认原件哈希一致，并以另存模板重新建图回读。
+- 正式验收默认模式时，核对执行 PID、`layer_standard.cleanup` 的删除与保留记录，并重开 SLDDRW 读取实际命名图层。若正式回包有标准名单但缺少清理记录，先确认连接是否加载了新版本。模板模式对照原模板策略及图纸格式导入的层。
+
 ## 参考图驱动的成形图与增量基准
 
 - 依据参考图确定视图、加工定位关系和标注层级。从实际模型几何、配置与方程读取量值。记录参考版次差异，禁止从 PDF 像素反推尺寸。

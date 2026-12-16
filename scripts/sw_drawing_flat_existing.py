@@ -922,6 +922,8 @@ def generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_
         paper, scale, layout = _choose_paper(bounds, dimensions, openings, spec.get("paperSize"), spec.get("scale"),
                                              outline=outline, available_formats=formats)
         sheet, template = _set_sheet(sw, drawing, paper, scale, formats[paper])
+        from scripts.sw_drawing_layers import apply_drawing_standard
+        layer_standard = apply_drawing_standard(drawing, spec)
         if settings is not None:
             _set_dimension_defaults(drawing, settings)
         view.UseSheetScale = 1
@@ -993,6 +995,7 @@ def generate_existing_flat_package(spec, source, drawing_path, pdf_path, report_
         raise RuntimeError("Existing-flat source or dependency hash changed")
     coverage = _coverage(openings, created, groups)
     result = {"status": "review_required", "manual_review_required": True,
+              "layer_standard": layer_standard,
               "mode": "existing_flat" if sheet_metal else "planar_part", "model": state, "paper": paper, "scale": scale, "template": str(template),
               "source_sha256": source_hash, "geometry_bounds_mm": bounds, "groups": groups,
               "outline": [[e.start.xy, e.end.xy] for e in outline if e.start and e.end],

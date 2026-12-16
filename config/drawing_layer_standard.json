@@ -1,0 +1,31 @@
+{
+  "layers": {
+    "outline": {"name": "轮廓实线层", "rgb": null, "style": "solid", "width_mm": 0.35},
+    "hidden": {"name": "虚线层", "rgb": [0, 255, 0], "style": "dashed", "width_mm": 0.18},
+    "center": {"name": "中心线层", "rgb": [255, 0, 0], "style": "center", "width_mm": 0.18},
+    "bend": {"name": "折弯线层", "rgb": null, "style": "dashed", "width_mm": 0.18},
+    "dimension": {"name": "标注层", "rgb": [128, 0, 255], "style": "solid", "width_mm": 0.18},
+    "text": {"name": "文字层", "rgb": null, "style": "solid", "width_mm": 0.18},
+    "border": {"name": "图框", "rgb": null, "style": "solid", "width_mm": 0.35}
+  },
+  "defaults": {
+    "dimension": ["annotation", "balloon", "datum", "gtol", "surface_finish", "weld", "revision_cloud", "dimension", "angle", "arc_length", "chamfer", "diameter", "hole", "linear", "ordinate", "radius", "angular_running"],
+    "center": ["centerline", "center_mark"],
+    "text": ["note", "general_table", "bom", "hole_table", "revision_table", "bend_table", "punch_table", "weld_table", "detail_view", "section_view", "auxiliary_view", "ortho_view", "misc_view", "location_label"],
+    "border": ["border"]
+  },
+  "cad_export": {
+    "entities": {"0": "outline", "15": "hidden", "31": "bend", "32": "bend"},
+    "entity_labels": {"0": "几何体", "15": "隐藏线", "31": "折弯线向上", "32": "折弯线向下"},
+    "line_styles": {"solid": 1, "dashed": 2, "center": 3},
+    "palette": [
+      {"rgb": [0, 255, 0], "aci": 3}
+    ]
+  },
+  "legacy_layers": {
+    "CENTER": "center",
+    "REF_DATUM": "by_line_style"
+  },
+  "sheet_format_layers": {"粗实线": "border"},
+  "empty_business_layers": ["细线层", "粗实线", "剖面线层", "双点划线层"]
+}
